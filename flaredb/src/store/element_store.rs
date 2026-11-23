@@ -108,9 +108,10 @@ pub struct FlareElementStore {
     /// Per-table-name locks that serialize table resolution and creation, so
     /// `get_table`/`get_or_create_table` are safe to call concurrently.
     table_create_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Per-PCollection locks held for the lifetime of a bundle writer. Paimon
-    /// append commits must observe the previous writer's snapshot; concurrent
-    /// writers can otherwise drop another bundle's committed rows.
+    /// Per-PCollection locks that serialize Paimon snapshot commits.
+    /// Individual bundle writers write data files concurrently and only acquire
+    /// this lock around `TableCommit::commit` so every snapshot observes the
+    /// previous commit without blocking other bundles' writes.
     table_write_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Fixed bucket count for keyed PCollections. Paimon bucket layout is
     /// immutable after table creation, so this is resolved once per store.
@@ -155,7 +156,6 @@ impl FlareElementStore {
         table_schema: Arc<RecordTableSchema>,
         batch: RecordBatch,
     ) -> Result<()> {
-        let _write_guard = self.table_write_lock(pcollection_id).lock_owned().await;
         let table = self.get_table(pcollection_id, &table_schema).await?;
         let builder = table.new_write_builder();
 
@@ -166,6 +166,7 @@ impl FlareElementStore {
         writer.write_arrow_batch(&batch).await?;
 
         let messages = writer.prepare_commit().await?;
+        let _commit_guard = self.table_write_lock(pcollection_id).lock_owned().await;
         builder.new_commit().commit(messages).await?;
 
         Ok(())
@@ -1028,7 +1029,6 @@ pub struct PCollectionWriter {
     pcollection_id: String,
     table: Option<Table>,
     writer: Option<TableWrite>,
-    write_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// Running minimum event-time across all batches written so far.
     min_ts: Option<i64>,
 }
@@ -1041,7 +1041,6 @@ impl PCollectionWriter {
             pcollection_id,
             table: None,
             writer: None,
-            write_guard: None,
             min_ts: None,
         }
     }
@@ -1060,12 +1059,6 @@ impl PCollectionWriter {
         }
 
         if self.writer.is_none() {
-            self.write_guard = Some(
-                self.store
-                    .table_write_lock(&self.pcollection_id)
-                    .lock_owned()
-                    .await,
-            );
             let table = self.store.get_table(&self.pcollection_id, &schema).await?;
             let writer = table.new_write_builder().new_write()?;
             self.table = Some(table);
@@ -1122,12 +1115,6 @@ impl PCollectionWriter {
             .register_if_absent(&self.pcollection_id, schema.clone());
 
         if self.writer.is_none() {
-            self.write_guard = Some(
-                self.store
-                    .table_write_lock(&self.pcollection_id)
-                    .lock_owned()
-                    .await,
-            );
             let table = self.store.get_table(&self.pcollection_id, &schema).await?;
             let writer = table.new_write_builder().new_write()?;
             self.table = Some(table);
@@ -1147,6 +1134,11 @@ impl PCollectionWriter {
     pub async fn commit(mut self) -> Result<()> {
         if let (Some(mut writer), Some(table)) = (self.writer.take(), self.table.take()) {
             let messages = writer.prepare_commit().await?;
+            let _commit_guard = self
+                .store
+                .table_write_lock(&self.pcollection_id)
+                .lock_owned()
+                .await;
             table
                 .new_write_builder()
                 .new_commit()
@@ -2372,6 +2364,43 @@ mod element_store_tests {
             .await
             .unwrap();
         assert_eq!(scanned.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn concurrent_bundle_writers_do_not_block_each_other_before_commit() {
+        let (_dir, store) = make_store().await;
+        let store = Arc::new(store);
+        let pc = "pc-overlapping-writers";
+
+        let mut slow_writer = PCollectionWriter::new(store.clone(), pc.to_string());
+        slow_writer
+            .write(vec![windowed_int(1, 10)])
+            .await
+            .unwrap();
+
+        // While `slow_writer` is still open and uncommitted, a second bundle
+        // writer must be able to write and commit without blocking.
+        let mut fast_writer = PCollectionWriter::new(store.clone(), pc.to_string());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            fast_writer.write(vec![windowed_int(2, 20)]).await.unwrap();
+            fast_writer.commit().await.unwrap();
+        })
+        .await
+        .expect("fast writer must not block on an uncommitted concurrent writer");
+
+        slow_writer
+            .write(vec![windowed_int(3, 30)])
+            .await
+            .unwrap();
+        slow_writer.commit().await.unwrap();
+
+        let scanned = store
+            .scan_windowed_values(ScanCollectionRequest {
+                pcollection_id: pc.to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(scanned.len(), 3);
     }
 
     #[tokio::test]

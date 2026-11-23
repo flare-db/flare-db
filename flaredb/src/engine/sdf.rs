@@ -90,21 +90,43 @@ pub struct SdfWorkItem {
     split_depth: usize,
     pub(crate) queued_bytes_accounted: bool,
     enqueued_at: Option<Instant>,
+    /// Delay requested by the SDK (`DelayedBundleApplication.requested_time_delay`)
+    /// before this residual should be scheduled.
+    delay: Duration,
 }
 
 impl SdfWorkItem {
     fn new(seed: Vec<u8>, holds: Vec<Timestamp>, split_depth: usize) -> Self {
+        Self::with_delay(seed, holds, split_depth, Duration::ZERO)
+    }
+
+    pub(crate) fn with_delay(
+        seed: Vec<u8>,
+        holds: Vec<Timestamp>,
+        split_depth: usize,
+        delay: Duration,
+    ) -> Self {
         Self {
             seed,
             holds,
             split_depth,
             queued_bytes_accounted: false,
             enqueued_at: Some(Instant::now()),
+            delay,
         }
     }
 
     pub(crate) fn enqueued_at(&self) -> Option<Instant> {
         self.enqueued_at
+    }
+
+    pub(crate) fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    pub(crate) fn mark_ready_now(&mut self) {
+        self.delay = Duration::ZERO;
+        self.enqueued_at = Some(Instant::now());
     }
 }
 
@@ -151,10 +173,10 @@ struct SplitMonitor {
     /// Sum of `beam:metric:element_count:v1` across every fused transform
     /// output at the previous tick.
     prev_output_element_count_sum: i64,
-    /// SDK-reported completion fraction for the active element.
-    prev_work_completed: Option<f32>,
-    /// SDK-reported remaining fraction for the active element.
-    prev_work_remaining: Option<f32>,
+    /// SDK-reported completed work for the active element(s).
+    prev_work_completed: Option<f64>,
+    /// SDK-reported remaining work for the active element(s).
+    prev_work_remaining: Option<f64>,
     /// Whether splitting is still allowed for this bundle;
     /// cleared once the SDK declines a split or progress polling fails.
     can_split: bool,
@@ -243,8 +265,8 @@ impl SplitMonitor {
 struct ProgressMetrics {
     read_index: i64,
     output_element_count_sum: i64,
-    work_completed: Option<f32>,
-    work_remaining: Option<f32>,
+    work_completed: Option<f64>,
+    work_remaining: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,16 +459,37 @@ impl SplitMonitor {
     }
 
     fn progress_sample(&self, metrics: &ProgressMetrics) -> Option<ProgressSample> {
-        if let Some(completed) = metrics.work_completed.map(f64::from).or_else(|| {
-            metrics
-                .work_remaining
-                .map(|remaining| 1.0 - f64::from(remaining))
-        }) {
+        // Beam's `WORK_COMPLETED` and `WORK_REMAINING` metrics share the same
+        // restriction-size magnitude (not necessarily pre-normalized to [0, 1]).
+        // Normalize `completed / (completed + remaining)` whenever both are
+        // present; fall back to clamping a single-sided fraction otherwise.
+        if let (Some(completed), Some(remaining)) = (metrics.work_completed, metrics.work_remaining)
+        {
+            let completed = completed.max(0.0);
+            let remaining = remaining.max(0.0);
+            let total = completed + remaining;
+            if total > 0.0 {
+                let completed_fraction = (completed / total).clamp(0.0, 1.0);
+                let remaining_fraction = (remaining / total).clamp(0.0, 1.0);
+                return Some(ProgressSample {
+                    source: ProgressSource::SdkWorkFraction,
+                    completed_fraction,
+                    remaining_fraction,
+                });
+            }
+        } else if let Some(completed) = metrics.work_completed {
             let completed_fraction = completed.clamp(0.0, 1.0);
             return Some(ProgressSample {
                 source: ProgressSource::SdkWorkFraction,
                 completed_fraction,
                 remaining_fraction: 1.0 - completed_fraction,
+            });
+        } else if let Some(remaining) = metrics.work_remaining {
+            let remaining_fraction = remaining.clamp(0.0, 1.0);
+            return Some(ProgressSample {
+                source: ProgressSource::SdkWorkFraction,
+                completed_fraction: 1.0 - remaining_fraction,
+                remaining_fraction,
             });
         }
 
@@ -504,7 +547,7 @@ impl SplitMonitor {
     }
 }
 
-fn same_float(left: Option<f32>, right: Option<f32>) -> bool {
+fn same_float(left: Option<f64>, right: Option<f64>) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => left.to_bits() == right.to_bits(),
         (None, None) => true,
@@ -1434,8 +1477,8 @@ fn residual_items(
 
     residuals
         .iter()
-        .filter_map(|residual| residual.application.as_ref())
-        .filter_map(|application| {
+        .filter_map(|residual| {
+            let application = residual.application.as_ref()?;
             if application.element.is_empty() {
                 // An empty residual element would re-run the bundle with no input
                 // and can loop forever; drop it rather than schedule a no-op.
@@ -1445,18 +1488,39 @@ fn residual_items(
                 );
                 None
             } else {
-                Some(application)
+                Some((
+                    application,
+                    requested_time_delay(residual.requested_time_delay.as_ref()),
+                ))
             }
         })
-        .map(|application| {
+        .map(|(application, delay)| {
             let holds = residual_item_holds(application, &outputs_by_transform, &boundary);
             debug!(
-                "SDF residual root: transform='{}', output_watermarks={:?}, holds={:?}",
-                application.transform_id, application.output_watermarks, holds
+                "SDF residual root: transform='{}', output_watermarks={:?}, holds={:?}, delay_ms={}",
+                application.transform_id,
+                application.output_watermarks,
+                holds,
+                delay.as_millis()
             );
-            SdfWorkItem::new(application.element.clone(), holds, split_depth)
+            SdfWorkItem::with_delay(application.element.clone(), holds, split_depth, delay)
         })
         .collect()
+}
+
+/// Convert a Beam `DelayedBundleApplication.requested_time_delay` protobuf
+/// duration into a non-negative `std::time::Duration`. Negative or absent
+/// delays schedule immediately (`Duration::ZERO`).
+fn requested_time_delay(delay: Option<&prost_types::Duration>) -> Duration {
+    let Some(delay) = delay else {
+        return Duration::ZERO;
+    };
+    if delay.seconds < 0 || (delay.seconds == 0 && delay.nanos <= 0) {
+        return Duration::ZERO;
+    }
+    let secs = delay.seconds as u64;
+    let nanos = delay.nanos.clamp(0, 999_999_999) as u32;
+    Duration::new(secs, nanos)
 }
 
 /// The output-watermark holds a single residual imposes on its stage's output.
@@ -1620,18 +1684,65 @@ fn extract_progress_metrics(resp: &ProcessBundleProgressResponse) -> ProgressMet
     metrics
 }
 
-/// Decode `beam:metrics:progress:v1` payloads, currently
-/// `IterableCoder(FloatCoder)` with one value for the active element.
-fn decode_progress_payload(payload: &[u8]) -> Option<f32> {
+/// Decode `beam:metrics:progress:v1` payloads: `IterableCoder(DoubleCoder)`.
+///
+/// Supports both fixed-length iterables (`count >= 0` followed by `count`
+/// big-endian IEEE-754 `f64` values) and unknown-length chunked iterables
+/// (`count == -1` followed by varint-sized chunks terminated by `0`).
+/// Multiple active-element values are summed per the Beam metrics spec.
+fn decode_progress_payload(payload: &[u8]) -> Option<f64> {
     let mut buf = payload;
-    if buf.remaining() < 8 {
+    if buf.remaining() < 4 {
         return None;
     }
     let count = buf.get_i32();
-    if count < 1 {
+    if count == 0 {
         return None;
     }
-    Some(buf.get_f32())
+    let mut sum = 0.0f64;
+    let mut seen = 0usize;
+    if count > 0 {
+        let count = count as usize;
+        if buf.remaining() < count.checked_mul(8)? {
+            return None;
+        }
+        for _ in 0..count {
+            let value = buf.get_f64();
+            if !value.is_finite() {
+                return None;
+            }
+            sum += value;
+            seen += 1;
+        }
+    } else if count == -1 {
+        loop {
+            let chunk_len = catch_unwind(AssertUnwindSafe(|| VarIntCoder.decode(&mut buf)))
+                .ok()?
+                .ok()?;
+            if chunk_len == 0 {
+                break;
+            }
+            if chunk_len < 0 {
+                return None;
+            }
+            let chunk_len = chunk_len as usize;
+            if buf.remaining() < chunk_len.checked_mul(8)? {
+                return None;
+            }
+            for _ in 0..chunk_len {
+                let value = buf.get_f64();
+                if !value.is_finite() {
+                    return None;
+                }
+                sum += value;
+                seen += 1;
+            }
+        }
+    } else {
+        return None;
+    }
+
+    (seen > 0).then_some(sum)
 }
 
 /// The byte range and element count a channel split hands back.
@@ -2100,10 +2211,12 @@ mod tests {
         assert_eq!(metrics.output_element_count_sum, 8_600_000);
     }
 
-    fn progress_float_info(urn: &str, value: f32) -> MonitoringInfo {
+    fn progress_double_info(urn: &str, values: &[f64]) -> MonitoringInfo {
         let mut payload = Vec::new();
-        payload.put_i32(1);
-        payload.put_f32(value);
+        payload.put_i32(values.len() as i32);
+        for &value in values {
+            payload.put_f64(value);
+        }
         MonitoringInfo {
             urn: urn.to_string(),
             r#type: "beam:metrics:progress:v1".to_string(),
@@ -2125,14 +2238,93 @@ mod tests {
     fn progress_metrics_extract_sdk_work_progress() {
         let resp = ProcessBundleProgressResponse {
             monitoring_infos: vec![
-                progress_float_info(beam_urns::WORK_COMPLETED_METRIC, 0.25),
-                progress_float_info(beam_urns::WORK_REMAINING_METRIC, 0.75),
+                progress_double_info(beam_urns::WORK_COMPLETED_METRIC, &[0.25]),
+                progress_double_info(beam_urns::WORK_REMAINING_METRIC, &[0.75]),
             ],
             ..Default::default()
         };
         let metrics = extract_progress_metrics(&resp);
         assert_eq!(metrics.work_completed, Some(0.25));
         assert_eq!(metrics.work_remaining, Some(0.75));
+    }
+
+    #[test]
+    fn progress_payload_decodes_double_iterables_and_rejects_invalid_bytes() {
+        // Multi-element fixed-length iterable sums active elements.
+        let multi = progress_double_info(beam_urns::WORK_COMPLETED_METRIC, &[3.0, 4.5]);
+        assert_eq!(decode_progress_payload(&multi.payload), Some(7.5));
+
+        // Unknown-length chunked iterable (-1, varint chunk len, doubles, 0).
+        let mut chunked = Vec::new();
+        chunked.put_i32(-1);
+        chunked.extend_from_slice(&varint_payload(2));
+        chunked.put_f64(2.0);
+        chunked.put_f64(6.0);
+        chunked.extend_from_slice(&varint_payload(0));
+        assert_eq!(decode_progress_payload(&chunked), Some(8.0));
+
+        // Truncated (e.g. 4-byte f32 payload) or NaN is rejected.
+        let mut truncated = Vec::new();
+        truncated.put_i32(1);
+        truncated.put_f32(0.5);
+        assert_eq!(decode_progress_payload(&truncated), None);
+
+        let nan = progress_double_info(beam_urns::WORK_COMPLETED_METRIC, &[f64::NAN]);
+        assert_eq!(decode_progress_payload(&nan.payload), None);
+    }
+
+    #[test]
+    fn progress_sample_normalizes_raw_restriction_size_units() {
+        let mut monitor = SplitMonitor::with_config(1, None, split_config());
+        let now = Instant::now();
+        // OffsetRange(0, 24): 2 blocks done, 22 remaining.
+        monitor.observe_progress(
+            &ProgressMetrics {
+                work_completed: Some(2.0),
+                work_remaining: Some(22.0),
+                ..Default::default()
+            },
+            now,
+        );
+        // 1s later: 4 blocks done, 20 remaining -> 2 blocks/sec -> 10s left.
+        let metrics = ProgressMetrics {
+            work_completed: Some(4.0),
+            work_remaining: Some(20.0),
+            ..Default::default()
+        };
+        let observation = monitor.observe_progress(&metrics, now + Duration::from_secs(1));
+        let estimate = observation.estimate.expect("remaining time estimate");
+        assert_eq!(estimate.source, ProgressSource::SdkWorkFraction);
+        assert!((estimate.seconds - 10.0).abs() < 0.001);
+        assert_eq!(
+            monitor.decision(
+                &metrics,
+                &observation,
+                now + Duration::from_secs(1),
+                true,
+                Duration::from_millis(200),
+            ),
+            SplitDecision::RequestPredictedSavings
+        );
+    }
+
+    #[test]
+    fn residual_items_preserve_requested_time_delay() {
+        let stage = splittable_stage(&["out"], "process", &[("out", "out")]);
+        let mut delayed = residual("process", "out", 5_000);
+        delayed.requested_time_delay = Some(prost_types::Duration {
+            seconds: 1,
+            nanos: 250_000_000,
+        });
+        let mut negative = residual("process", "out", 5_000);
+        negative.requested_time_delay = Some(prost_types::Duration {
+            seconds: -2,
+            nanos: 0,
+        });
+        let items = residual_items(&stage, &[delayed, negative], 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].delay(), Duration::from_millis(1250));
+        assert_eq!(items[1].delay(), Duration::ZERO);
     }
 
     #[test]

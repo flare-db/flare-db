@@ -25,7 +25,12 @@ use crate::{
 };
 use anyhow::anyhow;
 use beam_model_rs::v1::{ApiServiceDescriptor, Coder, Components};
-use std::{collections::HashMap, collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -75,26 +80,117 @@ fn remove_holds(map: &mut HashMap<String, Vec<Timestamp>>, stage: &str, holds: &
     }
 }
 
-fn enqueue_sdf_items(
+/// One delayed SDF residual awaiting its SDK-requested `requested_time_delay`.
+struct DelayedSdfItem {
+    due_at: Instant,
+    sequence: u64,
+    stage_id: String,
+    item: SdfWorkItem,
+}
+
+impl PartialEq for DelayedSdfItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.due_at == other.due_at && self.sequence == other.sequence
+    }
+}
+
+impl Eq for DelayedSdfItem {}
+
+impl PartialOrd for DelayedSdfItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedSdfItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order so `BinaryHeap` pops the earliest deadline first (FIFO on ties).
+        other
+            .due_at
+            .cmp(&self.due_at)
+            .then_with(|| other.sequence.cmp(&self.sequence))
+    }
+}
+
+/// Min-heap of delayed SDF residuals ordered by their wake-up deadline.
+#[derive(Default)]
+struct DelayedSdfQueue {
+    heap: BinaryHeap<DelayedSdfItem>,
+    next_sequence: u64,
+}
+
+impl DelayedSdfQueue {
+    fn push(&mut self, stage_id: String, item: SdfWorkItem, due_at: Instant) {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.heap.push(DelayedSdfItem {
+            due_at,
+            sequence,
+            stage_id,
+            item,
+        });
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.heap.peek().map(|entry| entry.due_at)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
+    fn pop_due(&mut self, now: Instant) -> Vec<(String, SdfWorkItem)> {
+        let mut due = Vec::new();
+        while self
+            .heap
+            .peek()
+            .is_some_and(|entry| entry.due_at <= now)
+        {
+            if let Some(entry) = self.heap.pop() {
+                due.push((entry.stage_id, entry.item));
+            }
+        }
+        due
+    }
+}
+
+/// Admit SDF work items: immediately-ready items enter `sdf_queues` and become
+/// schedulable right away, while items with a positive `requested_time_delay`
+/// are parked in `delayed_sdf` until their deadline elapses.
+///
+/// Output-watermark holds and `ExecutionCapacity` accounting apply immediately
+/// for both ready and delayed items so downstream watermarks never advance past
+/// deferred work and memory remains bounded.
+#[allow(clippy::too_many_arguments)]
+fn admit_sdf_items(
     scheduler: &mut NodeScheduler,
     sdf_queues: &mut HashMap<String, SdfQueue>,
+    delayed_sdf: &mut DelayedSdfQueue,
     residual_holds: &mut HashMap<String, Vec<Timestamp>>,
     capacity: &ExecutionCapacity,
     stage_id: &str,
     items: impl IntoIterator<Item = SdfWorkItem>,
-) -> anyhow::Result<usize> {
+    now: Instant,
+) -> anyhow::Result<(usize, usize)> {
     let queue = sdf_queues.entry(stage_id.to_string()).or_default();
-    let mut count = 0usize;
+    let mut ready_count = 0usize;
+    let mut delayed_count = 0usize;
     for mut item in items {
         if !item.queued_bytes_accounted {
             capacity.enqueue_sdf_item(item.seed.len());
             item.queued_bytes_accounted = true;
         }
         add_holds(residual_holds, stage_id, &item.holds);
-        queue.items.push_back(item);
-        count += 1;
+        let delay = item.delay();
+        if delay.is_zero() {
+            queue.items.push_back(item);
+            ready_count += 1;
+        } else {
+            delayed_sdf.push(stage_id.to_string(), item, now + delay);
+            delayed_count += 1;
+        }
     }
-    if count > 0 {
+    if ready_count > 0 || delayed_count > 0 {
         // Split events can arrive before the parent's final outcome. The parent
         // had to initialize and register the process descriptor before the SDK
         // could produce a residual, so these flags are valid immediately.
@@ -102,9 +198,32 @@ fn enqueue_sdf_items(
         scheduler
             .watermarks_mut()
             .set_residual_holds(residual_holds);
+    }
+    if ready_count > 0 {
         scheduler
             .watermarks_mut()
-            .enqueue_bundles(stage_id, count)?;
+            .enqueue_bundles(stage_id, ready_count)?;
+    }
+    Ok((ready_count, delayed_count))
+}
+
+/// Move all delayed SDF items whose deadline has arrived into `sdf_queues` and
+/// declare them to the scheduler. Their watermark holds and capacity bytes were
+/// already accounted when they were parked.
+fn promote_due_delayed_sdf(
+    scheduler: &mut NodeScheduler,
+    sdf_queues: &mut HashMap<String, SdfQueue>,
+    delayed_sdf: &mut DelayedSdfQueue,
+    now: Instant,
+) -> anyhow::Result<usize> {
+    let due = delayed_sdf.pop_due(now);
+    let count = due.len();
+    for (stage_id, mut item) in due {
+        item.mark_ready_now();
+        let queue = sdf_queues.entry(stage_id.clone()).or_default();
+        queue.initialized = true;
+        queue.items.push_back(item);
+        scheduler.watermarks_mut().enqueue_bundles(&stage_id, 1)?;
     }
     Ok(count)
 }
@@ -293,9 +412,11 @@ impl ExecutorDispatcher {
         let mut in_flight = JoinSet::new();
         // Timers to deliver the next time each re-armed stage runs.
         let mut pending_timers: HashMap<String, Vec<TimerEntry>> = HashMap::new();
-        // Pending residual work items per splittable stage, and the union of the
-        // output-watermark holds their deferred work imposes. Both per-run.
+        // Pending residual work items per splittable stage, delayed residuals
+        // awaiting `requested_time_delay`, and the union of the output-watermark
+        // holds their deferred work imposes. All per-run.
         let mut sdf_queues: HashMap<String, SdfQueue> = HashMap::new();
+        let mut delayed_sdf = DelayedSdfQueue::default();
         let mut residual_holds: HashMap<String, Vec<Timestamp>> = HashMap::new();
         // Split residuals are announced while their parent bundle is still
         // running so the scheduler can fill the stage's remaining bundle slots.
@@ -313,6 +434,9 @@ impl ExecutorDispatcher {
             // stage as complete before the timer fires. Holds clamp output only,
             // so this cannot deadlock a stage's own readiness.
             self.sync_event_time_holds(scheduler).await?;
+            // Promote any delayed SDF residuals whose SDK-requested delay has
+            // elapsed before asking the scheduler for ready stages.
+            promote_due_delayed_sdf(scheduler, &mut sdf_queues, &mut delayed_sdf, Instant::now())?;
             // Deferred-work (SDF residual) holds live in a separate multiset, so a
             // timer reconcile never erases them; apply them alongside the timers.
             scheduler
@@ -433,6 +557,16 @@ impl ExecutorDispatcher {
             }
 
             if in_flight.is_empty() {
+                let promoted_delayed = promote_due_delayed_sdf(
+                    scheduler,
+                    &mut sdf_queues,
+                    &mut delayed_sdf,
+                    Instant::now(),
+                )?;
+                if promoted_delayed > 0 {
+                    continue;
+                }
+
                 // (1) Runner-source progress (TestStream): one event per run. Apply
                 // the reported watermark / processing time, and either re-arm the
                 // source for its next event or mark it finished.
@@ -462,8 +596,13 @@ impl ExecutorDispatcher {
                 }
 
                 // Nothing is due now. A paused (TestStream) clock never advances on
-                // its own, so if the graph is not complete it is deadlocked.
+                // its own, so if no delayed SDF residuals are pending and the graph
+                // is not complete, it is deadlocked.
                 if self.timer_service.is_manual() {
+                    if let Some(due_at) = delayed_sdf.next_deadline() {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(due_at)).await;
+                        continue;
+                    }
                     if scheduler.is_complete() {
                         self.warn_stranded_event_time_timers().await;
                         break;
@@ -477,7 +616,26 @@ impl ExecutorDispatcher {
                     ));
                 }
 
-                match self.timer_service.next_processing_deadline().await? {
+                let pt_deadline = self.timer_service.next_processing_deadline().await?;
+                let sdf_deadline = delayed_sdf.next_deadline();
+                let now_instant = Instant::now();
+                let pt_wait = pt_deadline.map(|deadline| {
+                    let now = self.timer_service.now();
+                    Duration::from_millis(deadline.saturating_sub(now).max(0) as u64)
+                });
+                let sdf_wait =
+                    sdf_deadline.map(|due_at| due_at.saturating_duration_since(now_instant));
+
+                if let Some(wait) = sdf_wait
+                    && pt_wait.is_none_or(|pt| wait <= pt)
+                {
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    continue;
+                }
+
+                match pt_deadline {
                     Some(deadline) => {
                         let now = self.timer_service.now();
                         if now < deadline {
@@ -489,6 +647,9 @@ impl ExecutorDispatcher {
                             .await?
                             == 0
                         {
+                            if !delayed_sdf.is_empty() {
+                                continue;
+                            }
                             if scheduler.is_complete() {
                                 break;
                             }
@@ -513,6 +674,7 @@ impl ExecutorDispatcher {
                 }
             }
 
+            let next_delayed_sdf = delayed_sdf.next_deadline();
             let joined = tokio::select! {
                 biased;
                 joined = in_flight.join_next() => joined,
@@ -521,20 +683,32 @@ impl ExecutorDispatcher {
                     log::info!("additional SDK worker connected; adding execution capacity");
                     continue;
                 }
+                _ = async {
+                    if let Some(due_at) = next_delayed_sdf {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(due_at)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    continue;
+                }
                 Some((stage_id, item)) = immediate_sdf_rx.recv() => {
-                    let count = enqueue_sdf_items(
+                    let (ready_count, delayed_count) = admit_sdf_items(
                         scheduler,
                         &mut sdf_queues,
+                        &mut delayed_sdf,
                         &mut residual_holds,
                         &self.capacity,
                         &stage_id,
                         [item],
+                        Instant::now(),
                     )?;
                     let queue = sdf_queues
                         .get(&stage_id)
                         .expect("enqueued SDF stage must have a queue");
                     log::info!(
-                        "SDF stage '{stage_id}': queued {count} split work item immediately, \
+                        "SDF stage '{stage_id}': admitted split work item \
+                         (ready={ready_count}, delayed={delayed_count}), \
                          queue_depth={}, in_flight={}, holds={:?}",
                         queue.items.len(),
                         scheduler.watermarks().in_flight_bundles(&stage_id),
@@ -577,19 +751,22 @@ impl ExecutorDispatcher {
                         let queue = sdf_queues.entry(stage_id.clone()).or_default();
                         queue.initialized = outcome.initialized;
                         queue.progress_tick = Some(outcome.progress_tick);
-                        let count = enqueue_sdf_items(
+                        let (ready_count, delayed_count) = admit_sdf_items(
                             scheduler,
                             &mut sdf_queues,
+                            &mut delayed_sdf,
                             &mut residual_holds,
                             &self.capacity,
                             &stage_id,
                             outcome.items,
+                            Instant::now(),
                         )?;
                         let queue = sdf_queues
                             .get(&stage_id)
                             .expect("SDF completion stage must have a queue");
                         log::info!(
-                            "SDF stage '{stage_id}': queued {count} work item(s), queue_depth={}, \
+                            "SDF stage '{stage_id}': admitted work item(s) \
+                             (ready={ready_count}, delayed={delayed_count}), queue_depth={}, \
                              in_flight={}, holds={:?}",
                             queue.items.len(),
                             // This bundle has not been marked complete yet.
@@ -604,20 +781,23 @@ impl ExecutorDispatcher {
                         // can be marked complete, otherwise an empty in-flight set could
                         // briefly make the stage look finished.
                         while let Ok((event_stage, item)) = immediate_sdf_rx.try_recv() {
-                            let count = enqueue_sdf_items(
+                            let (ready_count, delayed_count) = admit_sdf_items(
                                 scheduler,
                                 &mut sdf_queues,
+                                &mut delayed_sdf,
                                 &mut residual_holds,
                                 &self.capacity,
                                 &event_stage,
                                 [item],
+                                Instant::now(),
                             )?;
                             let queue = sdf_queues
                                 .get(&event_stage)
                                 .expect("drained SDF stage must have a queue");
                             log::info!(
-                                "SDF stage '{event_stage}': queued {count} split work item before \
-                                 parent completion, queue_depth={}, in_flight={}, holds={:?}",
+                                "SDF stage '{event_stage}': admitted split work item before \
+                                 parent completion (ready={ready_count}, delayed={delayed_count}), \
+                                 queue_depth={}, in_flight={}, holds={:?}",
                                 queue.items.len(),
                                 scheduler.watermarks().in_flight_bundles(&event_stage),
                                 residual_holds.get(&event_stage)
@@ -882,5 +1062,121 @@ mod tests {
         remove_holds(&mut holds, "missing", &[1]);
         add_holds(&mut holds, "s", &[]);
         assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn delayed_sdf_queue_pops_items_in_deadline_then_fifo_order() {
+        let mut queue = DelayedSdfQueue::default();
+        let base = Instant::now();
+        let later = SdfWorkItem::with_delay(vec![3], vec![30], 1, Duration::from_millis(500));
+        let first = SdfWorkItem::with_delay(vec![1], vec![10], 1, Duration::from_millis(100));
+        let second = SdfWorkItem::with_delay(vec![2], vec![20], 1, Duration::from_millis(100));
+
+        queue.push("s".to_string(), later, base + Duration::from_millis(500));
+        queue.push("s".to_string(), first, base + Duration::from_millis(100));
+        queue.push("s".to_string(), second, base + Duration::from_millis(100));
+
+        assert_eq!(queue.next_deadline(), Some(base + Duration::from_millis(100)));
+        assert!(queue.pop_due(base + Duration::from_millis(50)).is_empty());
+
+        let due = queue.pop_due(base + Duration::from_millis(100));
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[0].1.seed, vec![1]);
+        assert_eq!(due[1].1.seed, vec![2]);
+        assert_eq!(queue.next_deadline(), Some(base + Duration::from_millis(500)));
+
+        let remaining = queue.pop_due(base + Duration::from_millis(500));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].1.seed, vec![3]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn delayed_sdf_items_hold_watermarks_and_capacity_without_double_counting_on_promotion() {
+        use crate::fusion::pipeline::ConsumerMetaData;
+        use crate::jobservice::urns::beam_urns;
+        use crate::transforms::from_urn;
+        use petgraph::Graph;
+
+        let mut graph = Graph::<ExecutableNode, ConsumerMetaData>::new();
+        let node = ExecutableNode::Runner(from_urn(
+            beam_urns::IMPULSE_TRANSFORM,
+            "sdf-stage".to_string(),
+            HashMap::new(),
+            HashMap::new(),
+        ));
+        let stage_id = node.id();
+        graph.add_node(node);
+        let executable = ExecutableGraph::from_graph_for_test(
+            graph,
+            ConsumerMetaData {
+                producer_transform_id: "root".to_string(),
+                produced_pcol_id: "root-pcol".to_string(),
+                coder_id: "coder".to_string(),
+                component_coder: None,
+                consumer_transfrom_id: stage_id.clone(),
+            },
+        );
+        let capacity = Arc::new(ExecutionCapacity::new(PoolConfig::for_concurrency(2, 2)));
+        let mut scheduler = NodeScheduler::new_with_capacity(executable, capacity.clone());
+        let mut sdf_queues = HashMap::new();
+        let mut delayed_sdf = DelayedSdfQueue::default();
+        let mut residual_holds = HashMap::new();
+        let now = Instant::now();
+
+        let item = SdfWorkItem::with_delay(
+            vec![1, 2, 3, 4],
+            vec![100],
+            1,
+            Duration::from_millis(250),
+        );
+        let (ready, delayed) = admit_sdf_items(
+            &mut scheduler,
+            &mut sdf_queues,
+            &mut delayed_sdf,
+            &mut residual_holds,
+            &capacity,
+            &stage_id,
+            [item],
+            now,
+        )
+        .unwrap();
+
+        assert_eq!((ready, delayed), (0, 1));
+        assert_eq!(scheduler.watermarks().queued_bundles(&stage_id), 0);
+        assert_eq!(residual_holds.get(&stage_id), Some(&vec![100]));
+        assert_eq!(capacity.snapshot().queued_sdf_items, 1);
+        assert_eq!(capacity.snapshot().queued_sdf_bytes, 4);
+        assert!(sdf_queues[&stage_id].items.is_empty());
+
+        // Not due yet.
+        assert_eq!(
+            promote_due_delayed_sdf(
+                &mut scheduler,
+                &mut sdf_queues,
+                &mut delayed_sdf,
+                now + Duration::from_millis(100),
+            )
+            .unwrap(),
+            0
+        );
+
+        // Once due, item moves to ready queue without duplicating holds or capacity.
+        assert_eq!(
+            promote_due_delayed_sdf(
+                &mut scheduler,
+                &mut sdf_queues,
+                &mut delayed_sdf,
+                now + Duration::from_millis(250),
+            )
+            .unwrap(),
+            1
+        );
+        assert!(delayed_sdf.is_empty());
+        assert_eq!(scheduler.watermarks().queued_bundles(&stage_id), 1);
+        assert_eq!(sdf_queues[&stage_id].items.len(), 1);
+        assert_eq!(residual_holds.get(&stage_id), Some(&vec![100]));
+        assert_eq!(capacity.snapshot().queued_sdf_items, 1);
+        assert_eq!(capacity.snapshot().queued_sdf_bytes, 4);
     }
 }
