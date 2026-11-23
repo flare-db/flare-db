@@ -148,6 +148,19 @@ impl ExecutableStage {
             .iter()
             .any(|transform| pardo_requires_time_sorted_input(&transform.transform))
     }
+
+    /// Whether this SDK stage is stateless and safe to partition across
+    /// multiple concurrent worker bundles without violating Beam semantics.
+    ///
+    /// Stages with user state, timers, `@RequiresTimeSortedInput`, or SDF
+    /// components must not be arbitrarily data-partitioned here. Side inputs
+    /// are read-only once produced and remain safe across concurrent bundles.
+    pub fn is_stateless_parallelizable(&self) -> bool {
+        self.user_states.is_empty()
+            && self.timers.is_empty()
+            && !self.requires_time_sorted_input()
+            && !self.is_splittable()
+    }
 }
 
 fn pardo_requires_time_sorted_input(transform: &PTransform) -> bool {

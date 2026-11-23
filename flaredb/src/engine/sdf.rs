@@ -44,8 +44,13 @@ use crate::{
 const MIN_PROGRESS_TICK: Duration = Duration::from_millis(100);
 /// The maximum duration between two consecutive `progress + split_evaluation` runs.
 const MAX_PROGRESS_TICK: Duration = Duration::from_secs(30);
-/// Default fraction of remaining work the SDK keeps after a split.
+/// Default fraction of remaining work the SDK keeps after a split when only
+/// one additional worker slot is available.
 const DEFAULT_SPLIT_FRACTION_OF_REMAINDER: f64 = 0.5;
+/// Maximum consecutive empty split responses before disabling splitting for a
+/// bundle. Temporary declines (e.g. before the first `try_claim`) back off and
+/// retry instead of permanently disabling splitting on the first miss.
+const MAX_CONSECUTIVE_EMPTY_SPLITS: u32 = 3;
 /// Minimum interval between progress-driven split requests for one bundle.
 const DEFAULT_SPLIT_COOLDOWN: Duration = MIN_PROGRESS_TICK;
 /// Multiplicative factor used when a poll does not reveal useful split work.
@@ -64,7 +69,9 @@ const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(5);
 struct SdfSplitConfig {
     split_cooldown: Duration,
     stall_after: Duration,
-    fraction_of_remainder: f64,
+    /// Explicit override for `DesiredSplit.fraction_of_remainder`, or `None` to
+    /// adapt to currently idle bundle capacity.
+    fraction_of_remainder: Option<f64>,
 }
 
 impl Default for SdfSplitConfig {
@@ -72,9 +79,70 @@ impl Default for SdfSplitConfig {
         Self {
             split_cooldown: DEFAULT_SPLIT_COOLDOWN,
             stall_after: DEFAULT_STALL_AFTER,
-            fraction_of_remainder: DEFAULT_SPLIT_FRACTION_OF_REMAINDER,
+            fraction_of_remainder: None,
         }
     }
+}
+
+impl SdfSplitConfig {
+    fn from_env() -> Self {
+        let mut config = Self::default();
+        if let Ok(raw) = std::env::var("FLAREDB_SDF_SPLIT_COOLDOWN_MS")
+            && let Ok(ms) = raw.parse::<u64>()
+            && ms > 0
+        {
+            config.split_cooldown = Duration::from_millis(ms);
+        }
+        if let Ok(raw) = std::env::var("FLAREDB_SDF_STALL_AFTER_MS")
+            && let Ok(ms) = raw.parse::<u64>()
+            && ms > 0
+        {
+            config.stall_after = Duration::from_millis(ms);
+        }
+        if let Ok(raw) = std::env::var("FLAREDB_SDF_SPLIT_FRACTION")
+            && let Ok(fraction) = raw.parse::<f64>()
+            && fraction.is_finite()
+            && fraction > 0.0
+            && fraction < 1.0
+        {
+            config.fraction_of_remainder = Some(fraction);
+        }
+        config
+    }
+}
+
+/// Choose `DesiredSplit.fraction_of_remainder` (the fraction the running bundle
+/// keeps). When no explicit override is configured, hand back a larger tail
+/// while multiple worker slots are idle so parallelism ramps up in fewer
+/// sequential split rounds, while keeping at least 25% on the parent bundle.
+fn adaptive_split_fraction(configured: Option<f64>, idle_slots: usize) -> f64 {
+    if let Some(fraction) = configured {
+        return fraction.clamp(0.05, 0.95);
+    }
+    let divisor = (2 + idle_slots).min(4) as f64;
+    (1.0 / divisor).min(DEFAULT_SPLIT_FRACTION_OF_REMAINDER)
+}
+
+/// Partition `spans` into up to `max_chunks` balanced contiguous byte ranges
+/// `(start, end)`. Used to fan out static `SplitAndSize` restrictions across
+/// workers at `t = 0` without waiting for dynamic channel splits.
+fn partition_initial_spans(spans: &[SdfInputSpan], max_chunks: usize) -> Vec<(usize, usize)> {
+    if spans.is_empty() || max_chunks == 0 {
+        return Vec::new();
+    }
+    let chunk_count = spans.len().min(max_chunks);
+    let base = spans.len() / chunk_count;
+    let remainder = spans.len() % chunk_count;
+    let mut ranges = Vec::with_capacity(chunk_count);
+    let mut offset = 0usize;
+    for chunk_index in 0..chunk_count {
+        let len = base + usize::from(chunk_index < remainder);
+        let start = spans[offset].start;
+        let end = spans[offset + len - 1].end;
+        ranges.push((start, end));
+        offset += len;
+    }
+    ranges
 }
 
 /// One deferred bundle's worth of SDF work.
@@ -194,6 +262,8 @@ struct SplitMonitor {
     split_requests: u64,
     /// Number of split responses that actually produced new work items.
     splits: u64,
+    /// Consecutive split responses that yielded no new work.
+    consecutive_empty_splits: u32,
     /// Wall-clock start used by the progress/time-based split policy.
     started: Instant,
     /// Most recent successful split, used to rate-limit time-based splits.
@@ -240,6 +310,7 @@ impl SplitMonitor {
             polls: 0,
             split_requests: 0,
             splits: 0,
+            consecutive_empty_splits: 0,
             started: Instant::now(),
             last_split: None,
             split_depth: 0,
@@ -507,6 +578,7 @@ impl SplitMonitor {
     }
 
     fn record_split(&mut self, now: Instant) {
+        self.consecutive_empty_splits = 0;
         self.last_split = Some(now);
         self.last_progress_at = now;
         self.last_progress = None;
@@ -517,6 +589,21 @@ impl SplitMonitor {
         self.prev_work_completed = None;
         self.prev_work_remaining = None;
         self.expedite_polling();
+    }
+
+    /// Record a split response that produced no new work. Backs off polling
+    /// and disables splitting only after `MAX_CONSECUTIVE_EMPTY_SPLITS`
+    /// consecutive declines so temporarily unsplittable bundles can recover.
+    fn record_empty_split(&mut self, now: Instant) -> bool {
+        self.consecutive_empty_splits += 1;
+        self.last_split = Some(now);
+        self.backoff_polling();
+        if self.consecutive_empty_splits >= MAX_CONSECUTIVE_EMPTY_SPLITS {
+            self.can_split = false;
+            true
+        } else {
+            false
+        }
     }
 
     fn next_poll_delay(&self) -> Duration {
@@ -622,26 +709,73 @@ impl SplittableStageExecutor {
             None => (None, Vec::new(), 0),
         };
 
-        // The first bundle runs the initialization stage to capture its seed;
-        // later bundles are seeded by their work item.
-        let bytes = if initialized {
-            seed_bytes.unwrap_or_default()
-        } else {
-            let mut initialization_bytes = None;
-            for stage in &plan.initialization_stages {
-                initialization_bytes = Some(
-                    self.run_initialization_stage(stage, initialization_bytes)
-                        .await?,
-                );
-            }
-            initialization_bytes.unwrap_or_default()
-        };
-
         // Dynamic split only applies to restriction-based SDF form.
         let allow_split = matches!(
             plan.process_kind,
             SplittableProcessKind::ProcessSizedElementsAndRestrictions
         );
+
+        // The first bundle runs the initialization stage to capture its seed;
+        // later bundles are seeded by their work item. When `SplitAndSize`
+        // already produced multiple initial restrictions, fan them out across
+        // available bundle slots immediately so static parallelism starts at
+        // t = 0 instead of waiting for progress ticks and channel splits.
+        let bytes = if initialized {
+            seed_bytes.unwrap_or_default()
+        } else {
+            let mut initialization_bytes = None;
+            for init_stage in &plan.initialization_stages {
+                initialization_bytes = Some(
+                    self.run_initialization_stage(init_stage, initialization_bytes)
+                        .await?,
+                );
+            }
+            let init_bytes = initialization_bytes.unwrap_or_default();
+            let max_chunks = self.capacity.config().total_bundle_slots;
+            if allow_split && !init_bytes.is_empty() && max_chunks > 1 {
+                let input_pcol = plan.process_stage.input_pcol();
+                let input_pcol_id = input_pcol.id().clone();
+                let input_coder_id = input_pcol.node().coder_id.clone();
+                if let Ok(spans) = decode_windowed_value_spans(
+                    &self.runtime,
+                    &input_pcol_id,
+                    &input_coder_id,
+                    &init_bytes,
+                ) && spans.len() > 1
+                {
+                    let chunks = partition_initial_spans(&spans, max_chunks);
+                    if chunks.len() > 1 {
+                        info!(
+                            "SDF stage '{}': fanning out {} initial restrictions into {} parallel bundles",
+                            stage.id(),
+                            spans.len(),
+                            chunks.len()
+                        );
+                        let (first_start, first_end) = chunks[0];
+                        for &(start, end) in &chunks[1..] {
+                            let mut item = SdfWorkItem::new(
+                                init_bytes[start..end].to_vec(),
+                                channel_item_holds(stage),
+                                0,
+                            );
+                            self.capacity.enqueue_sdf_item(item.seed.len());
+                            item.queued_bytes_accounted = true;
+                            immediate_items
+                                .send((stage.id().to_string(), item))
+                                .await
+                                .map_err(|_| anyhow!("SDF residual dispatcher closed"))?;
+                        }
+                        init_bytes[first_start..first_end].to_vec()
+                    } else {
+                        init_bytes
+                    }
+                } else {
+                    init_bytes
+                }
+            } else {
+                init_bytes
+            }
+        };
 
         let (response, progress_tick) = self
             .run_process_stage(
@@ -932,9 +1066,9 @@ impl SplittableStageExecutor {
 
         let mut split_residual_roots: Vec<DelayedBundleApplication> = Vec::new();
         let mut channel_items: Vec<SdfWorkItem> = Vec::new();
-        let split_config = SdfSplitConfig::default();
+        let split_config = SdfSplitConfig::from_env();
         info!(
-            "SDF split policy: cooldown_ms={}, stall_after_ms={}, fraction={}, split_depth={}",
+            "SDF split policy: cooldown_ms={}, stall_after_ms={}, fraction={:?}, split_depth={}",
             split_config.split_cooldown.as_millis(),
             split_config.stall_after.as_millis(),
             split_config.fraction_of_remainder,
@@ -1302,11 +1436,15 @@ async fn poll_progress_and_maybe_split(
     }
     let input_spans = input_spans.as_deref().unwrap_or_default();
 
+    let split_fraction = adaptive_split_fraction(
+        monitor.config.fraction_of_remainder,
+        capacity.idle_bundle_slots(),
+    );
     let mut desired_splits = HashMap::new();
     desired_splits.insert(
         input_transform_id.to_string(),
         DesiredSplit {
-            fraction_of_remainder: monitor.config.fraction_of_remainder,
+            fraction_of_remainder: split_fraction,
             allowed_split_points: Vec::new(),
             estimated_input_elements: monitor.estimated_input_elements,
         },
@@ -1324,14 +1462,23 @@ async fn poll_progress_and_maybe_split(
     let channel_items_before = channel_items.len();
 
     if split.channel_splits.is_empty() {
-        // SDK cannot split (nothing left, or unsupported). Note that any
-        // `residual_roots` in this response are not scheduled.
-        monitor.can_split = false;
+        // SDK declined to split (nothing left, temporarily unsplittable, or
+        // unsupported). Back off and retry up to MAX_CONSECUTIVE_EMPTY_SPLITS
+        // before disabling splitting for this bundle.
+        let disabled = monitor.record_empty_split(Instant::now());
         info!(
             "SDF split response: instruction_id={bundle_instruction_id}, \
-             residual_roots={reported_roots}, channel_splits=0, action=disable-splitting, \
-             split_requests={}, splits={}",
-            monitor.split_requests, monitor.splits
+             residual_roots={reported_roots}, channel_splits=0, action={}, \
+             consecutive_empty={}, split_requests={}, splits={}, next_tick_ms={}",
+            if disabled {
+                "disable-splitting"
+            } else {
+                "backoff-empty-split"
+            },
+            monitor.consecutive_empty_splits,
+            monitor.split_requests,
+            monitor.splits,
+            monitor.tick.as_millis()
         );
         return Ok(());
     }
@@ -1412,11 +1559,11 @@ async fn poll_progress_and_maybe_split(
     let new_residual_roots = split_residual_roots.len() - residual_roots_before;
     let new_channel_items = channel_items.len() - channel_items_before;
     if new_items.is_empty() {
-        monitor.can_split = false;
+        let disabled = monitor.record_empty_split(Instant::now());
         warn!(
-            "SDF split for instruction_id={} returned no new work; disabling further \
-             splits for this bundle",
-            bundle_instruction_id
+            "SDF split for instruction_id={} returned no new work (consecutive_empty={}, \
+             disabled={})",
+            bundle_instruction_id, monitor.consecutive_empty_splits, disabled
         );
     } else {
         let mut first = new_items.remove(0);
@@ -2230,7 +2377,7 @@ mod tests {
         SdfSplitConfig {
             split_cooldown: Duration::from_millis(100),
             stall_after: Duration::from_secs(5),
-            fraction_of_remainder: 0.5,
+            fraction_of_remainder: Some(0.5),
         }
     }
 
@@ -2659,5 +2806,57 @@ mod tests {
             !new_items[0].queued_bytes_accounted,
             "capacity accounting must happen when the item is admitted"
         );
+    }
+
+    #[test]
+    fn partition_initial_spans_distributes_restrictions_evenly_and_disjointly() {
+        assert!(partition_initial_spans(&[], 4).is_empty());
+        assert!(partition_initial_spans(&spans(3), 0).is_empty());
+        assert_eq!(partition_initial_spans(&spans(1), 4), vec![(0, 2)]);
+        // 5 elements across 3 slots -> sizes [2, 2, 1] -> byte ranges [0..4, 4..8, 8..10].
+        assert_eq!(
+            partition_initial_spans(&spans(5), 3),
+            vec![(0, 4), (4, 8), (8, 10)]
+        );
+        // Fewer elements than slots -> 1 element per chunk.
+        assert_eq!(
+            partition_initial_spans(&spans(2), 8),
+            vec![(0, 2), (2, 4)]
+        );
+    }
+
+    #[test]
+    fn adaptive_split_fraction_scales_with_idle_capacity() {
+        assert!((adaptive_split_fraction(None, 0) - 0.5).abs() < 1e-9);
+        assert!((adaptive_split_fraction(None, 1) - (1.0 / 3.0)).abs() < 1e-9);
+        assert!((adaptive_split_fraction(None, 2) - 0.25).abs() < 1e-9);
+        assert!((adaptive_split_fraction(None, 16) - 0.25).abs() < 1e-9);
+        assert!((adaptive_split_fraction(Some(0.4), 16) - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn temporary_empty_splits_back_off_before_disabling_and_reset_on_success() {
+        let mut monitor = SplitMonitor::with_config(10, None, split_config());
+        let now = Instant::now();
+        assert!(!monitor.record_empty_split(now));
+        assert!(monitor.can_split);
+        assert_eq!(monitor.tick, Duration::from_millis(200));
+
+        assert!(!monitor.record_empty_split(now + Duration::from_millis(200)));
+        assert!(monitor.can_split);
+        assert_eq!(monitor.tick, Duration::from_millis(400));
+
+        // A productive split resets the consecutive-empty counter.
+        monitor.record_split(now + Duration::from_millis(600));
+        assert_eq!(monitor.consecutive_empty_splits, 0);
+        assert!(monitor.can_split);
+
+        // Reaching MAX_CONSECUTIVE_EMPTY_SPLITS disables further splits.
+        for i in 0..MAX_CONSECUTIVE_EMPTY_SPLITS - 1 {
+            assert!(!monitor.record_empty_split(now + Duration::from_secs(u64::from(i + 1))));
+            assert!(monitor.can_split);
+        }
+        assert!(monitor.record_empty_split(now + Duration::from_secs(10)));
+        assert!(!monitor.can_split);
     }
 }

@@ -305,12 +305,12 @@ impl StageState {
         {
             return false;
         }
-        // A stage's first run is a single bundle. Additional concurrent bundles
-        // are only valid for declared work items (SDF residuals), so with a
-        // concurrency ceiling above one the scheduler must not start a second
-        // copy of the first run when it is polled again before that bundle
-        // completes.
-        if !self.completed && self.in_flight > 0 && self.queued == 0 {
+        // Additional concurrent bundles while a wave is already in flight must
+        // come from declared work items (SDF residuals or pre-planned stateless
+        // worker partitions). A new wave (from `pending`, `rerun_pending`, or a
+        // watermark advance) must wait until the current wave drains so its
+        // incremental read cursor has committed before the next wave reads.
+        if self.in_flight > 0 && self.queued == 0 {
             return false;
         }
         // A stage that has never run starts once its inputs are produced; a
@@ -854,12 +854,13 @@ impl WatermarkManager {
         if stage_state.in_flight >= stage_state.max_in_flight {
             bail!("stage '{stage}' already has its maximum number of bundles in flight");
         }
-        // The first run is one bundle; further bundles must come from declared
-        // work items (e.g. SDF residuals). Without this, a stage with a
-        // concurrency ceiling above one could start duplicate first-run bundles.
-        if !stage_state.completed && stage_state.in_flight > 0 && stage_state.queued == 0 {
+        // Concurrent bundles while a wave is in flight must come from declared
+        // queued work items (SDF residuals or pre-planned worker partitions).
+        // Starting a new wave before the current wave drains would race on the
+        // stage's incremental read cursor.
+        if stage_state.in_flight > 0 && stage_state.queued == 0 {
             bail!(
-                "stage '{stage}' already has its first bundle in flight and no queued work items"
+                "stage '{stage}' already has a bundle in flight and no queued work items"
             );
         }
         let watermark_rerun = stage_state.kind == StageKind::WatermarkGated
@@ -2813,5 +2814,46 @@ mod tests {
             MAX_TIMESTAMP,
             "a bounded source must always be able to satisfy the global-window gate"
         );
+    }
+
+    #[test]
+    fn pending_input_waits_for_in_flight_wave_before_starting_next_wave() {
+        let mut manager = WatermarkManager::new();
+        manager.add_stage("A", vec![], vec![], vec!["p".to_string()]);
+        manager.add_stage("B", vec!["p".to_string()], vec![], vec!["q".to_string()]);
+        manager.set_max_in_flight("B", 4).unwrap();
+
+        // A produces wave 1.
+        manager.start_bundle("A").unwrap();
+        manager.complete_bundle_with_min("A", Some(10)).unwrap();
+        manager.refresh();
+
+        // B starts a 2-bundle wave (1 initial + 1 queued partition).
+        manager.start_bundle("B").unwrap();
+        manager.enqueue_bundles("B", 1).unwrap();
+        assert!(manager.ready_stages().contains(&"B".to_string()));
+        manager.start_bundle("B").unwrap();
+        assert_eq!(manager.in_flight_bundles("B"), 2);
+        assert_eq!(manager.queued_bundles("B"), 0);
+
+        // Upstream A appends more rows while B's wave is still in flight.
+        manager.mark_rerun("A").unwrap();
+        manager.start_bundle("A").unwrap();
+        manager.complete_bundle_with_min("A", Some(20)).unwrap();
+
+        // First bundle of B's wave completes (in_flight drops 2 -> 1, completed = true).
+        // B must NOT start wave 2 until bundle 2 of wave 1 finishes and commits its cursor.
+        manager.complete_bundle_with_min("B", Some(10)).unwrap();
+        assert_eq!(manager.in_flight_bundles("B"), 1);
+        assert!(
+            !manager.ready_stages().contains(&"B".to_string()),
+            "new wave must wait for in-flight wave to drain"
+        );
+        assert!(manager.start_bundle("B").is_err());
+
+        // Once bundle 2 completes, B is immediately ready for wave 2.
+        manager.complete_bundle_with_min("B", Some(10)).unwrap();
+        assert_eq!(manager.in_flight_bundles("B"), 0);
+        assert!(manager.ready_stages().contains(&"B".to_string()));
     }
 }

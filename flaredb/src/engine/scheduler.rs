@@ -89,29 +89,39 @@ impl NodeScheduler {
             }
         }
 
-        // A splittable stage may run several residual bundles at once: the stage
-        // publishes independent work items and a bounded number of executor
-        // slots pull from that queue. Only element-based residuals are
-        // independent (the runner does not support keyed SDFs), so other process
-        // kinds stay at one bundle.
-        let splittable_concurrency = capacity.config().total_bundle_slots;
+        // A splittable stage (or a stateless SDK worker stage whose input has
+        // multiple Paimon data splits) may run several bundles concurrently up
+        // to the fixed job-wide worker-pool capacity. Keyed SDFs and stateful/
+        // timed/time-sorted worker stages stay at one bundle.
+        let stage_concurrency = capacity.config().total_bundle_slots;
         let mut splittable_stages = 0usize;
+        let mut parallel_worker_stages = 0usize;
         for index in graph.get_executable_graph().node_indices() {
             let node = &graph.get_executable_graph()[index];
-            if let ExecutableNode::Splittable(stage) = node
-                && stage.plan().process_kind
-                    == SplittableProcessKind::ProcessSizedElementsAndRestrictions
-            {
-                watermarks
-                    .set_max_in_flight(stage.id(), splittable_concurrency)
-                    .ok();
-                splittable_stages += 1;
+            match node {
+                ExecutableNode::Splittable(stage)
+                    if stage.plan().process_kind
+                        == SplittableProcessKind::ProcessSizedElementsAndRestrictions =>
+                {
+                    watermarks
+                        .set_max_in_flight(stage.id(), stage_concurrency)
+                        .ok();
+                    splittable_stages += 1;
+                }
+                ExecutableNode::Worker(stage) if stage.is_stateless_parallelizable() => {
+                    watermarks
+                        .set_max_in_flight(&stage.id(), stage_concurrency)
+                        .ok();
+                    parallel_worker_stages += 1;
+                }
+                _ => {}
             }
         }
-        if splittable_stages > 0 {
+        if splittable_stages > 0 || parallel_worker_stages > 0 {
             info!(
-                "scheduler: {splittable_stages} splittable stage(s), up to \
-                 {splittable_concurrency} concurrent bundle(s) each"
+                "scheduler: {splittable_stages} splittable stage(s) and \
+                 {parallel_worker_stages} stateless worker stage(s), up to \
+                 {stage_concurrency} concurrent bundle(s) each"
             );
         }
 

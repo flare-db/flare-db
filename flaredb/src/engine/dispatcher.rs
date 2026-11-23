@@ -15,13 +15,13 @@ use crate::{
             pool::{HarnessPool, WorkerLease},
             state::{SideInputRegistry, UserStateRegistry},
         },
-        runtime::BundleRuntime,
+        runtime::{BundleRuntime, stage_source_transform_id},
         scheduler::NodeScheduler,
         timer::TimerService,
         watermark::{MIN_TIMESTAMP, Timestamp, format_timestamp},
     },
     fusion::pipeline::{ExecutableGraph, ExecutableNode},
-    store::element_store::FlareElementStore,
+    store::element_store::{FlareElementStore, WindowedValueStream},
 };
 use anyhow::anyhow;
 use beam_model_rs::v1::{ApiServiceDescriptor, Coder, Components};
@@ -44,7 +44,7 @@ enum StageRun {
     Sdf { outcome: SdfBundleOutcome },
 }
 
-/// Pending bundle work for one splittable stage.
+/// Pending residual work items for one splittable stage.
 #[derive(Default)]
 struct SdfQueue {
     /// The initialization bundle has run (carried forward across bundles).
@@ -53,6 +53,19 @@ struct SdfQueue {
     items: VecDeque<SdfWorkItem>,
     /// Stage-specific duration between two consecutive `progress + split_evaluation` runs.
     progress_tick: Option<Duration>,
+}
+
+/// Active multi-partition wave for a stateless SDK `Worker` stage.
+///
+/// Each partition bundle reads a disjoint subset of Paimon data splits. The
+/// reader's durable incremental cursor advances to `latest_snapshot` only once
+/// every bundle in the wave completes.
+struct WorkerPartitionWave {
+    reader_id: String,
+    pcollection_id: String,
+    latest_snapshot: i64,
+    streams: VecDeque<WindowedValueStream>,
+    total_input_count: usize,
 }
 
 /// Add each hold in `holds` to `map[stage]` (a multiset).
@@ -413,10 +426,12 @@ impl ExecutorDispatcher {
         // Timers to deliver the next time each re-armed stage runs.
         let mut pending_timers: HashMap<String, Vec<TimerEntry>> = HashMap::new();
         // Pending residual work items per splittable stage, delayed residuals
-        // awaiting `requested_time_delay`, and the union of the output-watermark
-        // holds their deferred work imposes. All per-run.
+        // awaiting `requested_time_delay`, active stateless worker partition
+        // waves, and the union of the output-watermark holds deferred SDF work
+        // imposes. All per-run.
         let mut sdf_queues: HashMap<String, SdfQueue> = HashMap::new();
         let mut delayed_sdf = DelayedSdfQueue::default();
+        let mut worker_waves: HashMap<String, WorkerPartitionWave> = HashMap::new();
         let mut residual_holds: HashMap<String, Vec<Timestamp>> = HashMap::new();
         // Split residuals are announced while their parent bundle is still
         // running so the scheduler can fill the stage's remaining bundle slots.
@@ -458,6 +473,7 @@ impl ExecutorDispatcher {
             let scheduled = scheduler.next_nodes_with_limit(leases.len());
             leases.truncate(scheduled.len());
 
+            let mut enqueued_worker_partitions = false;
             for ((idx, node), lease) in scheduled.into_iter().zip(leases) {
                 let runtime = self.new_bundle_runtime(&lease);
                 let input_metadata = scheduler.input_edge_metadata(idx);
@@ -506,6 +522,63 @@ impl ExecutorDispatcher {
                     _ => (None, false, None),
                 };
 
+                // For stateless SDK worker stages, partition multi-split Paimon
+                // inputs across available worker slots. The first bundle plans
+                // the wave and enqueues the remaining partitions; subsequent
+                // bundles pop from that wave.
+                let worker_input_stream = match &node {
+                    ExecutableNode::Worker(stage)
+                        if timers.is_empty() && stage.is_stateless_parallelizable() =>
+                    {
+                        if let Some(wave) = worker_waves.get_mut(&stage_id) {
+                            wave.streams.pop_front()
+                        } else {
+                            let max_partitions = self.workers.config().total_bundle_slots;
+                            let reader_id = stage_source_transform_id(stage);
+                            let pcollection_id = stage.input_pcol().id().clone();
+                            if let Some(planned) = self
+                                .store
+                                .plan_incremental_windowed_partitions(
+                                    &reader_id,
+                                    &pcollection_id,
+                                    max_partitions,
+                                )
+                                .await?
+                            {
+                                let mut streams: VecDeque<WindowedValueStream> =
+                                    planned.streams.into();
+                                let first = streams.pop_front();
+                                let remaining = streams.len();
+                                if remaining > 0 {
+                                    log::info!(
+                                        "Worker stage '{stage_id}': fanning out {} disjoint \
+                                         input partitions across worker pool",
+                                        remaining + 1
+                                    );
+                                    worker_waves.insert(
+                                        stage_id.clone(),
+                                        WorkerPartitionWave {
+                                            reader_id,
+                                            pcollection_id,
+                                            latest_snapshot: planned.latest_snapshot,
+                                            streams,
+                                            total_input_count: 0,
+                                        },
+                                    );
+                                    scheduler
+                                        .watermarks_mut()
+                                        .enqueue_bundles(&stage_id, remaining)?;
+                                    enqueued_worker_partitions = true;
+                                }
+                                first
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+
                 let immediate_sdf_tx = immediate_sdf_tx.clone();
                 let split_proposals_tx = split_proposals_tx.clone();
                 let scheduler_capacity = scheduler.capacity().clone();
@@ -535,15 +608,27 @@ impl ExecutorDispatcher {
                         (idx, run.0, run.1)
                     } else {
                         let mut executor = StageExecutor::new(runtime);
-                        let result = executor
-                            .execute_with_timers(
-                                node,
-                                input_metadata,
-                                output_metadata,
-                                timers,
-                                input_watermark,
-                            )
-                            .await;
+                        let result = if let Some(input_stream) = worker_input_stream {
+                            executor
+                                .execute_with_input_stream(
+                                    node,
+                                    input_metadata,
+                                    output_metadata,
+                                    input_stream,
+                                    input_watermark,
+                                )
+                                .await
+                        } else {
+                            executor
+                                .execute_with_timers(
+                                    node,
+                                    input_metadata,
+                                    output_metadata,
+                                    timers,
+                                    input_watermark,
+                                )
+                                .await
+                        };
                         let input_count = executor.last_input_count();
                         (
                             idx,
@@ -554,6 +639,10 @@ impl ExecutorDispatcher {
                         )
                     }
                 });
+            }
+
+            if enqueued_worker_partitions {
+                continue;
             }
 
             if in_flight.is_empty() {
@@ -808,12 +897,28 @@ impl ExecutorDispatcher {
                     StageRun::Plain { input_count } => input_count,
                 };
 
-                // Take the committed minimum only on the producer's last in-flight
-                // bundle (the end of a wave). Concurrent producer bundles fold into
-                // one running min, so a per-bundle take could clear another bundle's
-                // contribution; taking at wave end yields the min over the whole
-                // wave. `in_flight_bundles` still counts this bundle.
-                let is_last_of_wave = scheduler.watermarks().in_flight_bundles(&stage_id) <= 1;
+                // Take the committed minimum (and commit any multi-partition
+                // worker read cursor) only on the producer's last bundle of the
+                // wave: `in_flight_bundles` still counts this bundle, and
+                // `queued_bundles` must also be zero.
+                let is_last_of_wave = scheduler.watermarks().in_flight_bundles(&stage_id) <= 1
+                    && scheduler.watermarks().queued_bundles(&stage_id) == 0;
+                let input_count = if let Some(wave) = worker_waves.get_mut(&stage_id) {
+                    wave.total_input_count += input_count.unwrap_or(0);
+                    if is_last_of_wave {
+                        let wave = worker_waves
+                            .remove(&stage_id)
+                            .expect("worker wave present above");
+                        self.store
+                            .set_cursor(&wave.reader_id, &wave.pcollection_id, wave.latest_snapshot)
+                            .await?;
+                        Some(wave.total_input_count)
+                    } else {
+                        None
+                    }
+                } else {
+                    input_count
+                };
                 let output_min_ts = if is_last_of_wave {
                     scheduler
                         .output_edge_metadata_all(idx)

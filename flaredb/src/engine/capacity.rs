@@ -160,6 +160,14 @@ impl ExecutionCapacity {
         snapshot.in_flight_bundles + snapshot.queued_sdf_items + snapshot.split_reservations
     }
 
+    /// Number of currently idle bundle slots after accounting for in-flight
+    /// bundles, queued SDF items, and active split reservations.
+    pub fn idle_bundle_slots(&self) -> usize {
+        self.config
+            .total_bundle_slots
+            .saturating_sub(self.outstanding())
+    }
+
     /// Reserve a slot for a bundle that creates new work.
     pub fn try_acquire_bundle(&self) -> bool {
         self.try_acquire_in_flight(|outstanding| outstanding < self.config.total_bundle_slots)

@@ -26,6 +26,7 @@ use crate::{
         },
     },
     fusion::pipeline::{ConsumerMetaData, ExecutableNode},
+    store::element_store::WindowedValueStream,
     transforms::{ExecutionContext, SourceReportSink},
 };
 
@@ -74,13 +75,14 @@ impl Executor for StageExecutor {
         output_edge_metadata: Vec<ConsumerMetaData>,
         input_watermark: i64,
     ) -> anyhow::Result<ControlResponse> {
-        self.execute_node(
+        self.execute_node_with_input(
             node,
             input_edge_metadata,
             output_edge_metadata,
             None,
             Vec::new(),
             input_watermark,
+            None,
         )
         .await
     }
@@ -96,13 +98,35 @@ impl StageExecutor {
         timers: Vec<TimerEntry>,
         input_watermark: i64,
     ) -> anyhow::Result<ControlResponse> {
-        self.execute_node(
+        self.execute_node_with_input(
             node,
             input_edge_metadata,
             output_edge_metadata,
             None,
             timers,
             input_watermark,
+            None,
+        )
+        .await
+    }
+
+    /// Execute a stateless SDK stage over a pre-planned input partition stream.
+    pub async fn execute_with_input_stream(
+        &mut self,
+        node: ExecutableNode,
+        input_edge_metadata: Vec<ConsumerMetaData>,
+        output_edge_metadata: Vec<ConsumerMetaData>,
+        input_stream: WindowedValueStream,
+        input_watermark: i64,
+    ) -> anyhow::Result<ControlResponse> {
+        self.execute_node_with_input(
+            node,
+            input_edge_metadata,
+            output_edge_metadata,
+            None,
+            Vec::new(),
+            input_watermark,
+            Some(input_stream),
         )
         .await
     }
@@ -137,9 +161,32 @@ impl StageExecutor {
         node: ExecutableNode,
         input_edge_metadata: Vec<ConsumerMetaData>,
         output_edge_metadata: Vec<ConsumerMetaData>,
+        instruction_id: Option<String>,
+        timers: Vec<TimerEntry>,
+        input_watermark: i64,
+    ) -> anyhow::Result<ControlResponse> {
+        self.execute_node_with_input(
+            node,
+            input_edge_metadata,
+            output_edge_metadata,
+            instruction_id,
+            timers,
+            input_watermark,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_node_with_input(
+        &mut self,
+        node: ExecutableNode,
+        input_edge_metadata: Vec<ConsumerMetaData>,
+        output_edge_metadata: Vec<ConsumerMetaData>,
         _instruction_id: Option<String>,
         timers: Vec<TimerEntry>,
         input_watermark: i64,
+        preplanned_input: Option<WindowedValueStream>,
     ) -> anyhow::Result<ControlResponse> {
         match node {
             ExecutableNode::Worker(executable_stage) => {
@@ -246,6 +293,18 @@ impl StageExecutor {
                                         )
                                         .await
                                         .map(|()| 0)
+                                } else if let Some(input_stream) = preplanned_input {
+                                    input_runtime
+                                        .process_input_stream(
+                                            input_instruction_id,
+                                            input_consumer_transform_id,
+                                            input_pcollection_id,
+                                            input_coder_id,
+                                            None,
+                                            input_timer_endpoints,
+                                            input_stream,
+                                        )
+                                        .await
                                 } else {
                                     input_runtime
                                         .process_input_elements(

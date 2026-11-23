@@ -745,6 +745,92 @@ impl FlareElementStore {
         })
     }
 
+    /// Plan an incremental read of `pcollection_id` for `reader_id` partitioned
+    /// into up to `max_partitions` disjoint [`WindowedValueStream`]s.
+    ///
+    /// Returns `Ok(None)` when there are 0 or 1 Paimon data splits (or
+    /// `max_partitions <= 1`), so callers can fall back to the single-bundle
+    /// path without overhead. Returned streams have `latest = None` so they do
+    /// not advance `reader_id`'s cursor individually; the caller must call
+    /// [`Self::set_cursor`] with `latest_snapshot` once the entire wave of
+    /// partition bundles has succeeded.
+    pub async fn plan_incremental_windowed_partitions(
+        self: &Arc<Self>,
+        reader_id: &str,
+        pcollection_id: &str,
+        max_partitions: usize,
+    ) -> Result<Option<PlannedWindowedPartitions>> {
+        if max_partitions <= 1 {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.registry.get(pcollection_id) else {
+            return Ok(None);
+        };
+        let identifier = self.table_identifier(pcollection_id);
+        let table = match self.catalog.get_table(&identifier).await {
+            Ok(table) => table,
+            Err(paimon::Error::TableNotExist { .. }) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+
+        let manager = table.snapshot_manager();
+        let Some(latest) = manager.get_latest_snapshot_id().await? else {
+            return Ok(None);
+        };
+        let cursor = self.cursor(reader_id, pcollection_id).await?;
+        let earliest = manager.earliest_snapshot_id().await?.unwrap_or(latest);
+        let floor = earliest - 1;
+        let start = cursor.map(|cursor| cursor.max(floor)).unwrap_or(floor);
+        if start >= latest {
+            return Ok(None);
+        }
+
+        let read_builder = table.new_read_builder();
+        let plan = read_builder
+            .new_incremental_scan(IncrementalScanMode::Auto, start, latest)
+            .plan()
+            .await?;
+        let splits = plan.data_splits();
+        if splits.len() <= 1 {
+            return Ok(None);
+        }
+
+        let partition_count = splits.len().min(max_partitions);
+        let mut grouped: Vec<Vec<_>> = (0..partition_count).map(|_| Vec::new()).collect();
+        for (idx, split) in splits.into_iter().enumerate() {
+            grouped[idx % partition_count].push(split);
+        }
+
+        let read = read_builder.new_read()?;
+        let mut streams = Vec::with_capacity(partition_count);
+        for chunk in grouped {
+            if chunk.is_empty() {
+                continue;
+            }
+            let inner = read.to_arrow(&chunk)?;
+            streams.push(WindowedValueStream {
+                store: Arc::clone(self),
+                reader_id: reader_id.to_string(),
+                pcollection_id: pcollection_id.to_string(),
+                table_schema: Some(Arc::clone(&table_schema)),
+                inner: Some(inner),
+                // Cursor is advanced atomically by the dispatcher once every
+                // partition bundle in this wave completes.
+                latest: None,
+                advanced: true,
+            });
+        }
+
+        if streams.len() <= 1 {
+            return Ok(None);
+        }
+
+        Ok(Some(PlannedWindowedPartitions {
+            streams,
+            latest_snapshot: latest,
+        }))
+    }
+
     /// Ingest a pre-built [`RecordBatch`] with its known table schema.
     ///
     /// The schema is also cached for later scans.
@@ -1151,6 +1237,12 @@ impl PCollectionWriter {
         }
         Ok(())
     }
+}
+
+/// Disjoint incremental read partitions for a stateless multi-bundle wave.
+pub struct PlannedWindowedPartitions {
+    pub streams: Vec<WindowedValueStream>,
+    pub latest_snapshot: i64,
 }
 
 /// A lazy, streaming read of a PCollection's appended windowed values.
@@ -2401,6 +2493,59 @@ mod element_store_tests {
             .await
             .unwrap();
         assert_eq!(scanned.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn plan_incremental_windowed_partitions_disjointly_covers_all_rows_until_cursor_commits() {
+        let (_dir, store) = make_store().await;
+        let store = Arc::new(store);
+        let pc = "pc-partitioned-read";
+
+        // Commit multiple separate bundles so Paimon produces multiple data splits.
+        for value in 0..6 {
+            let mut writer = PCollectionWriter::new(store.clone(), pc.to_string());
+            writer
+                .write(vec![windowed_int(value, value * 10)])
+                .await
+                .unwrap();
+            writer.commit().await.unwrap();
+        }
+
+        let planned = store
+            .plan_incremental_windowed_partitions("reader-a", pc, 3)
+            .await
+            .unwrap()
+            .expect("multiple snapshots should yield multiple partitions");
+        assert!(planned.streams.len() >= 2 && planned.streams.len() <= 3);
+
+        let mut seen = Vec::new();
+        for mut stream in planned.streams {
+            while let Some(batch) = stream.next_batch().await.unwrap() {
+                for item in batch {
+                    if let BeamRecord::PRIMITIVE(PrimitiveValue::Int64(v)) = item.value {
+                        seen.push(v);
+                    }
+                }
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+
+        // Individual partition streams must not advance the cursor prematurely.
+        assert_eq!(store.cursor("reader-a", pc).await.unwrap(), None);
+
+        // Once the wave commits the cursor, subsequent incremental plans are empty.
+        store
+            .set_cursor("reader-a", pc, planned.latest_snapshot)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .plan_incremental_windowed_partitions("reader-a", pc, 3)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

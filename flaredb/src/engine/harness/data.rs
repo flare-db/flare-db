@@ -158,8 +158,7 @@ impl DataChannel {
 
         // Clear the element multiplexer — old entries from the previous
         // worker are stale.
-        self.runner_stream.senders().clear();
-        self.runner_stream.receivers().clear();
+        self.runner_stream.clear();
 
         log::info!("data channel reset for next worker");
     }
@@ -249,22 +248,7 @@ impl DataChannel {
         UnboundedSender<ElementStreamPayload>,
         Arc<Mutex<UnboundedReceiver<ElementStreamPayload>>>,
     ) {
-        if let Some(sender) = inner_stream.senders().get(&key) {
-            let receiver = inner_stream
-                .receivers()
-                .get(&key)
-                .expect("sender exists without matching receiver");
-
-            return (sender.value().clone(), Arc::clone(receiver.value()));
-        }
-
-        let (tx, rx) = mpsc::unbounded_channel();
-        let receiver = Arc::new(Mutex::new(rx));
-
-        inner_stream.senders().insert(key.clone(), tx.clone());
-        inner_stream.receivers().insert(key, Arc::clone(&receiver));
-
-        (tx, receiver)
+        inner_stream.get_or_create(key)
     }
 
     pub fn get_receiver(
@@ -371,27 +355,43 @@ pub enum ElementKey {
 /// Each caller (executor, transform) registers a key and gets its own receiver queue.
 pub struct ElementStreamMultiplexer {
     /// Senders for each element key; created on first access.
-    senders: DashMap<ElementKey, UnboundedSender<ElementStreamPayload>>,
-    /// Corresponding receivers; one per key.
-    receivers: DashMap<ElementKey, Arc<Mutex<UnboundedReceiver<ElementStreamPayload>>>>,
+    /// Sender/receiver channel pairs keyed by `(instruction_id, transform_id)`
+    /// (and `timer_family_id` for timers). Stored together in one `DashMap` so
+    /// concurrent `route_elements` and `get_receiver` calls atomically share
+    /// the exact same channel without TOCTOU races.
+    streams: DashMap<
+        ElementKey,
+        (
+            UnboundedSender<ElementStreamPayload>,
+            Arc<Mutex<UnboundedReceiver<ElementStreamPayload>>>,
+        ),
+    >,
 }
 
 impl ElementStreamMultiplexer {
     pub fn new() -> Self {
         Self {
-            senders: DashMap::new(),
-            receivers: DashMap::new(),
+            streams: DashMap::new(),
         }
     }
 
-    pub fn senders(&self) -> &DashMap<ElementKey, UnboundedSender<ElementStreamPayload>> {
-        &self.senders
+    pub fn get_or_create(
+        &self,
+        key: ElementKey,
+    ) -> (
+        UnboundedSender<ElementStreamPayload>,
+        Arc<Mutex<UnboundedReceiver<ElementStreamPayload>>>,
+    ) {
+        let entry = self.streams.entry(key).or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (tx, Arc::new(Mutex::new(rx)))
+        });
+        let (tx, rx) = entry.value();
+        (tx.clone(), Arc::clone(rx))
     }
 
-    pub fn receivers(
-        &self,
-    ) -> &DashMap<ElementKey, Arc<Mutex<UnboundedReceiver<ElementStreamPayload>>>> {
-        &self.receivers
+    pub fn clear(&self) {
+        self.streams.clear();
     }
 }
 
@@ -663,5 +663,49 @@ mod tests {
             .expect("server shutdown before timeout")
             .expect("server task")
             .expect("server shutdown");
+    }
+
+    #[tokio::test]
+    async fn concurrent_get_or_create_stream_never_panics_or_splits_channels() {
+        let mux = Arc::new(ElementStreamMultiplexer::new());
+        let mut handles = Vec::new();
+        for i in 0..64 {
+            let mux_sender = Arc::clone(&mux);
+            let mux_receiver = Arc::clone(&mux);
+            let key = ElementKey::Data(DataKey {
+                instruction_id: format!("inst-{i}"),
+                transform_id: "sink".to_string(),
+            });
+            let key_clone = key.clone();
+            handles.push(tokio::spawn(async move {
+                let (tx, _) = mux_sender.get_or_create(key_clone);
+                tx.send(ElementStreamPayload::Data(DataChunk {
+                    key: DataKey {
+                        instruction_id: format!("inst-{i}"),
+                        transform_id: "sink".to_string(),
+                    },
+                    data: Data {
+                        instruction_id: format!("inst-{i}"),
+                        transform_id: "sink".to_string(),
+                        data: vec![i as u8],
+                        is_last: true,
+                    },
+                }))
+                .expect("send chunk");
+            }));
+            handles.push(tokio::spawn(async move {
+                let (_, rx) = mux_receiver.get_or_create(key);
+                let payload = rx.lock().await.recv().await.expect("receive chunk");
+                match payload {
+                    ElementStreamPayload::Data(chunk) => {
+                        assert_eq!(chunk.data.data, vec![i as u8]);
+                    }
+                    ElementStreamPayload::Timers(_) => panic!("expected data chunk"),
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("concurrent stream task must not panic");
+        }
     }
 }

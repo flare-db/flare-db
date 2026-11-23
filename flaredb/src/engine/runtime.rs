@@ -37,7 +37,7 @@ use crate::{
     fusion::{pipeline::ConsumerMetaData, stage::ExecutableStage},
     jobservice::urns::beam_urns,
     store::{
-        element_store::{FlareElementStore, PCollectionWriter},
+        element_store::{FlareElementStore, PCollectionWriter, WindowedValueStream},
         record::{BeamRecord, PrimitiveValue},
     },
     transforms::{FlareRunnerTransform, SourceProgress},
@@ -469,6 +469,58 @@ impl BundleRuntime {
         window_expiration_timers: Vec<(String, String)>,
         requires_time_sorted_input: bool,
     ) -> anyhow::Result<usize> {
+        self.process_input_elements_inner(
+            input_instruction_id,
+            consumer_transform_id,
+            input_pcollection_id,
+            input_coder_id,
+            input_component_coder_ids,
+            timer_endpoints,
+            window_expiration_timers,
+            requires_time_sorted_input,
+            None,
+        )
+        .await
+    }
+
+    /// Stream a pre-planned partition of a PCollection into one SDK bundle.
+    pub async fn process_input_stream(
+        &self,
+        input_instruction_id: String,
+        consumer_transform_id: String,
+        input_pcollection_id: String,
+        input_coder_id: String,
+        input_component_coder_ids: Option<Vec<String>>,
+        timer_endpoints: Vec<(String, String)>,
+        input_stream: WindowedValueStream,
+    ) -> anyhow::Result<usize> {
+        self.process_input_elements_inner(
+            input_instruction_id,
+            consumer_transform_id,
+            input_pcollection_id,
+            input_coder_id,
+            input_component_coder_ids,
+            timer_endpoints,
+            Vec::new(),
+            false,
+            Some(input_stream),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_input_elements_inner(
+        &self,
+        input_instruction_id: String,
+        consumer_transform_id: String,
+        input_pcollection_id: String,
+        input_coder_id: String,
+        input_component_coder_ids: Option<Vec<String>>,
+        timer_endpoints: Vec<(String, String)>,
+        window_expiration_timers: Vec<(String, String)>,
+        requires_time_sorted_input: bool,
+        preplanned_stream: Option<WindowedValueStream>,
+    ) -> anyhow::Result<usize> {
         debug!("Spawned task to send stage's input elements to worker");
         debug!(
             "Sending input elements: instruction_id={}, transform_id={}",
@@ -523,7 +575,9 @@ impl BundleRuntime {
         } else {
             None
         };
-        let mut input = if ordered_input.is_none() {
+        let mut input = if let Some(stream) = preplanned_stream {
+            Some(stream)
+        } else if ordered_input.is_none() {
             Some(
                 self.store
                     .stream_windowed_values_since(
