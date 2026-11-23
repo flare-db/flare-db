@@ -83,6 +83,7 @@ impl Executor for StageExecutor {
             Vec::new(),
             input_watermark,
             None,
+            false,
         )
         .await
     }
@@ -106,6 +107,31 @@ impl StageExecutor {
             timers,
             input_watermark,
             None,
+            false,
+        )
+        .await
+    }
+
+    /// Execute a node, delivering `timers` and informing runner transforms
+    /// whether the entire upstream chain has permanently completed.
+    pub async fn execute_with_timers_and_completion(
+        &mut self,
+        node: ExecutableNode,
+        input_edge_metadata: Vec<ConsumerMetaData>,
+        output_edge_metadata: Vec<ConsumerMetaData>,
+        timers: Vec<TimerEntry>,
+        input_watermark: i64,
+        upstream_complete: bool,
+    ) -> anyhow::Result<ControlResponse> {
+        self.execute_node_with_input(
+            node,
+            input_edge_metadata,
+            output_edge_metadata,
+            None,
+            timers,
+            input_watermark,
+            None,
+            upstream_complete,
         )
         .await
     }
@@ -127,6 +153,7 @@ impl StageExecutor {
             Vec::new(),
             input_watermark,
             Some(input_stream),
+            false,
         )
         .await
     }
@@ -173,6 +200,7 @@ impl StageExecutor {
             timers,
             input_watermark,
             None,
+            false,
         )
         .await
     }
@@ -187,6 +215,7 @@ impl StageExecutor {
         timers: Vec<TimerEntry>,
         input_watermark: i64,
         preplanned_input: Option<WindowedValueStream>,
+        upstream_complete: bool,
     ) -> anyhow::Result<ControlResponse> {
         match node {
             ExecutableNode::Worker(executable_stage) => {
@@ -560,6 +589,7 @@ impl StageExecutor {
                                 processing_time: self.runtime.timer_service().now(),
                                 input_watermark,
                                 input_is_bounded,
+                                upstream_complete,
                                 output_coder: output_coder.clone(),
                                 window_merger: self.runtime.window_merger(),
                                 source_reports: Some(SourceReportSink(

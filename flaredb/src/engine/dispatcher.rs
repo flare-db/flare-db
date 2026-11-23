@@ -489,6 +489,21 @@ impl ExecutorDispatcher {
                 scheduler
                     .watermarks()
                     .validate_bundle_input_watermark(&stage_id, input_watermark)?;
+                let upstream_complete = if matches!(node, ExecutableNode::Runner(_)) {
+                    let upstream_wm = scheduler
+                        .watermarks()
+                        .input_watermark(&stage_id)
+                        .unwrap_or(MIN_TIMESTAMP);
+                    upstream_wm >= crate::engine::watermark::MAX_TIMESTAMP
+                        && scheduler.watermarks().is_upstream_chain_quiescent(&stage_id)
+                        && self
+                            .timer_service
+                            .next_processing_deadline()
+                            .await?
+                            .is_none()
+                } else {
+                    false
+                };
 
                 // A splittable stage runs one bundle per queued work item. Take
                 // the next item here (the initialization bundle has no item), so
@@ -620,12 +635,13 @@ impl ExecutorDispatcher {
                                 .await
                         } else {
                             executor
-                                .execute_with_timers(
+                                .execute_with_timers_and_completion(
                                     node,
                                     input_metadata,
                                     output_metadata,
                                     timers,
                                     input_watermark,
+                                    upstream_complete,
                                 )
                                 .await
                         };

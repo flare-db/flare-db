@@ -424,9 +424,12 @@ impl BeamWindow {
         match self {
             BeamWindow::Global => GLOBAL_WINDOW_MAX_TIMESTAMP_MILLIS,
             BeamWindow::Interval { end_millis, .. } => end_millis - 1,
-            // Custom windows are opaque to the runner. Batch pipelines with a
-            // finished source use MAX_TIMESTAMP and therefore still close them.
-            BeamWindow::Opaque { .. } => BEAM_MAX_TIMESTAMP_MILLIS,
+            // Custom windows are opaque to the runner, so like `Global` their
+            // end stays below `BEAM_MAX_TIMESTAMP_MILLIS` (`MAX_TIMESTAMP`); this
+            // keeps them open during finite watermarks and lets strict `<`
+            // completion checks fire and close them when the bounded source
+            // finishes at `MAX_TIMESTAMP`.
+            BeamWindow::Opaque { .. } => GLOBAL_WINDOW_MAX_TIMESTAMP_MILLIS,
         }
     }
 
@@ -2125,6 +2128,19 @@ mod beam_wire_tests {
         ] {
             assert_eq!(BeamWindow::from_binary_key(&key), None);
         }
+    }
+
+    #[test]
+    fn opaque_window_max_timestamp_is_strictly_below_beam_max() {
+        let opaque = BeamWindow::Opaque {
+            coder_id: "CustomWindowCoder".to_string(),
+            bytes: vec![1, 2, 3],
+        };
+        assert_eq!(
+            opaque.max_timestamp_millis(),
+            GLOBAL_WINDOW_MAX_TIMESTAMP_MILLIS
+        );
+        assert!(opaque.max_timestamp_millis() < BEAM_MAX_TIMESTAMP_MILLIS);
     }
 }
 

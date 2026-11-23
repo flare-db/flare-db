@@ -1121,6 +1121,15 @@ impl WatermarkManager {
         self.upstream_chain_is_quiescent(stage)
     }
 
+    /// Whether every transitive upstream producer of `stage` is quiescent
+    /// (completed, with no in-flight, queued, pending, re-armed, empty-held,
+    /// or watermark-held work).
+    pub fn is_upstream_chain_quiescent(&self, stage: &str) -> bool {
+        self.stages
+            .get(stage)
+            .is_some_and(|state| self.upstream_chain_is_quiescent(state))
+    }
+
     /// Whether every producer in this stage's upstream chain has no outstanding
     /// work. This recursively walks the main and side inputs so a gated aggregate
     /// cannot observe a partial result from a transform whose own producer still
@@ -2855,5 +2864,34 @@ mod tests {
         manager.complete_bundle_with_min("B", Some(10)).unwrap();
         assert_eq!(manager.in_flight_bundles("B"), 0);
         assert!(manager.ready_stages().contains(&"B".to_string()));
+    }
+
+    #[test]
+    fn is_upstream_chain_quiescent_checks_transitive_producers() {
+        let mut manager = manager(&[
+            ("A", &[], &[], &["p"]),
+            ("B", &["p"], &[], &["q"]),
+            ("C", &["q"], &[], &["r"]),
+        ]);
+
+        assert!(!manager.is_upstream_chain_quiescent("C"));
+        assert!(!manager.is_upstream_chain_quiescent("missing"));
+
+        manager.start_bundle("A").unwrap();
+        manager.complete_bundle_with_min("A", Some(10)).unwrap();
+        manager.report_source_finished("A").unwrap();
+        manager.refresh();
+        assert!(manager.is_upstream_chain_quiescent("B"));
+        assert!(!manager.is_upstream_chain_quiescent("C"));
+
+        manager.start_bundle("B").unwrap();
+        assert!(!manager.is_upstream_chain_quiescent("C"));
+        manager.complete_bundle_with_min("B", Some(10)).unwrap();
+        manager.refresh();
+        assert!(manager.is_upstream_chain_quiescent("C"));
+
+        // Re-arming A makes C's transitive upstream non-quiescent again.
+        manager.mark_rerun("A").unwrap();
+        assert!(!manager.is_upstream_chain_quiescent("C"));
     }
 }

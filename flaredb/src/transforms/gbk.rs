@@ -1,6 +1,6 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    io::Cursor,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -18,7 +18,10 @@ use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef,
 };
-use arrow_select::{concat::concat, take::take};
+use arrow_select::{
+    concat::{concat, concat_batches},
+    take::take,
+};
 use async_trait::async_trait;
 use beam_model_rs::v1::{
     Coder, Components, Environment, FunctionSpec, PCollection, PTransform, WindowingStrategy,
@@ -76,6 +79,8 @@ static NEXT_GBK_SPILL_CHUNK_ID: AtomicI64 = AtomicI64::new(1);
 // Match the normal Arrow batch scale instead of paying Paimon/Arrow setup costs
 // for every 1,024 generated groups.
 const OUTPUT_BATCH_SIZE: usize = 8 * 1024;
+const MAX_COALESCED_CHUNK_ROWS: usize = OUTPUT_BATCH_SIZE;
+const MAX_COALESCED_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
 /// DataFusion resources used to externally sort one bundle's input.
 ///
@@ -150,6 +155,81 @@ struct GroupIdentity {
     window: Vec<u8>,
 }
 
+fn batch_slice_memory_bytes(batch: &RecordBatch) -> usize {
+    batch.columns().iter().fold(0usize, |total, col| {
+        let bytes = col
+            .to_data()
+            .get_slice_memory_size()
+            .unwrap_or_else(|_| col.get_array_memory_size());
+        total.saturating_add(bytes)
+    })
+}
+
+fn compact_record_batch(batch: RecordBatch) -> Result<RecordBatch> {
+    if batch.num_rows() == 0 {
+        return Ok(batch);
+    }
+    let physical = batch.get_array_memory_size();
+    let logical = batch_slice_memory_bytes(&batch);
+    let is_sliced = batch.columns().iter().any(|col| col.offset() > 0);
+    if !is_sliced && physical <= logical.saturating_mul(2).saturating_add(4096) {
+        return Ok(batch);
+    }
+    let count =
+        u32::try_from(batch.num_rows()).map_err(|_| anyhow!("GBK chunk row count exceeds u32"))?;
+    let indices = UInt32Array::from_iter_values(0..count);
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|col| take(col.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(batch.schema(), columns)?)
+}
+
+fn coalesce_arrow_chunks(chunks: Vec<ArrowValueChunk>) -> Result<Vec<ArrowValueChunk>> {
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut iter = chunks.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let mut run = vec![first];
+        let mut run_rows = run[0].batch.num_rows();
+        let mut run_bytes = batch_slice_memory_bytes(&run[0].batch);
+
+        while let Some(next) = iter.peek() {
+            let next_rows = next.batch.num_rows();
+            let next_bytes = batch_slice_memory_bytes(&next.batch);
+            if run_rows.saturating_add(next_rows) > MAX_COALESCED_CHUNK_ROWS
+                || run_bytes.saturating_add(next_bytes) > MAX_COALESCED_CHUNK_BYTES
+            {
+                break;
+            }
+            let next = iter.next().expect("peeked element exists");
+            run_rows = run_rows.saturating_add(next_rows);
+            run_bytes = run_bytes.saturating_add(next_bytes);
+            run.push(next);
+        }
+
+        if run.len() == 1 {
+            let mut only = run.into_iter().next().expect("single chunk");
+            only.batch = compact_record_batch(only.batch)?;
+            out.push(only);
+        } else {
+            let schema = run[0].batch.schema();
+            let (timestamp_min, timestamp_max) = chunk_timestamp_extrema(&run);
+            let batches: Vec<&RecordBatch> = run.iter().map(|chunk| &chunk.batch).collect();
+            let batch = concat_batches(&schema, batches)?;
+            out.push(ArrowValueChunk {
+                batch,
+                timestamp_min: timestamp_min.unwrap_or(i64::MAX),
+                timestamp_max: timestamp_max.unwrap_or(i64::MIN),
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn arrow_chunks_memory_bytes(chunks: &[ArrowValueChunk]) -> usize {
     chunks.iter().fold(0usize, |total, chunk| {
         total.saturating_add(chunk.batch.get_array_memory_size())
@@ -188,12 +268,9 @@ struct SpilledChunkRef {
     group: GroupIdentity,
     generation: i64,
     chunk_id: i64,
-}
-
-struct SpillRow {
-    reference: SpilledChunkRef,
-    payload: Vec<u8>,
-    memory_bytes: usize,
+    segment_id: i64,
+    offset: u64,
+    len: u64,
 }
 
 #[derive(Debug)]
@@ -203,16 +280,6 @@ struct ArrowPane {
     timestamp_millis: i64,
     window: BeamWindow,
     pane: PaneInfo,
-}
-
-fn gbk_chunks_dir(store: &FlareElementStore) -> PathBuf {
-    Path::new(store.catalog.warehouse())
-        .join(".gbk-spill")
-        .join("chunks")
-}
-
-fn gbk_chunk_file_path(store: &FlareElementStore, chunk_id: i64) -> PathBuf {
-    gbk_chunks_dir(store).join(format!("{chunk_id}.arrow"))
 }
 
 fn encode_arrow_chunk(batch: &RecordBatch) -> Result<Vec<u8>> {
@@ -233,70 +300,231 @@ fn decode_arrow_chunk(payload: &[u8]) -> Result<RecordBatch> {
         .ok_or_else(|| anyhow!("GBK spill payload contained no Arrow batch"))
 }
 
-/// Append spilled Arrow chunks directly to individual chunk files under
-/// `.gbk-spill/chunks/{chunk_id}.arrow`.
-async fn append_gbk_spill_rows(store: &FlareElementStore, rows: &[SpillRow]) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let chunks_dir = gbk_chunks_dir(store);
-    tokio::fs::create_dir_all(&chunks_dir).await?;
-    for row in rows {
-        let path = gbk_chunk_file_path(store, row.reference.chunk_id);
-        tokio::fs::write(&path, &row.payload).await?;
-    }
-    Ok(())
+struct GbkSpillStoreInner {
+    dir: Option<Arc<TempDir>>,
+    next_segment_id: i64,
+    live_chunks_per_segment: HashMap<i64, usize>,
 }
 
-/// Read spilled Arrow value chunks by looking up their unique `chunk_id` file
-/// in O(1) time, avoiding any full-table scan.
-async fn read_gbk_spill_chunks(
-    store: &FlareElementStore,
-    references: &[SpilledChunkRef],
-) -> Result<Vec<ArrowValueChunk>> {
-    if references.is_empty() {
-        return Ok(Vec::new());
+impl Default for GbkSpillStoreInner {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            next_segment_id: 1,
+            live_chunks_per_segment: HashMap::new(),
+        }
     }
-    let mut chunks = Vec::with_capacity(references.len());
-    for reference in references {
-        let path = gbk_chunk_file_path(store, reference.chunk_id);
-        let payload = tokio::fs::read(&path).await.map_err(|err| {
-            anyhow!(
-                "GBK spill chunk file is missing for chunk id {}: {err}",
-                reference.chunk_id
-            )
-        })?;
-        let batch = decode_arrow_chunk(&payload)?;
-        let timestamps = batch
-            .column_by_name(WINDOW_TIMESTAMP_COLUMN)
-            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
-            .ok_or_else(|| anyhow!("GBK spill payload has invalid event timestamp column"))?;
-        let (mut timestamp_min, mut timestamp_max) = (i64::MAX, i64::MIN);
-        for index in 0..timestamps.len() {
-            if !timestamps.is_null(index) {
-                timestamp_min = timestamp_min.min(timestamps.value(index));
-                timestamp_max = timestamp_max.max(timestamps.value(index));
+}
+
+/// Per-stage segmented spill storage under `<warehouse>/.gbk-spill/gbk-state-*`.
+///
+/// Packs each spill flush into a single contiguous segment file and deletes
+/// segments once every live chunk reference in that segment has been released.
+/// The backing `TempDir` guarantees cleanup when the stage is dropped.
+#[derive(Clone, Default)]
+struct GbkSpillStore {
+    inner: Arc<Mutex<GbkSpillStoreInner>>,
+}
+
+impl GbkSpillStore {
+    fn segment_file_path(dir: &Path, segment_id: i64) -> PathBuf {
+        dir.join(format!("segment-{segment_id}.spill"))
+    }
+
+    #[cfg(test)]
+    fn segment_path(&self, segment_id: i64) -> Option<PathBuf> {
+        let inner = self.inner.lock().expect("gbk spill store lock not poisoned");
+        inner
+            .dir
+            .as_ref()
+            .map(|dir| Self::segment_file_path(dir.path(), segment_id))
+    }
+
+    #[cfg(test)]
+    fn dir_path(&self) -> Option<PathBuf> {
+        let inner = self.inner.lock().expect("gbk spill store lock not poisoned");
+        inner.dir.as_ref().map(|dir| dir.path().to_path_buf())
+    }
+
+    async fn write_segment(
+        &self,
+        store: &FlareElementStore,
+        payloads: Vec<Vec<u8>>,
+    ) -> Result<(i64, Vec<(u64, u64)>)> {
+        if payloads.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let existing_dir = {
+            self.inner
+                .lock()
+                .expect("gbk spill store lock not poisoned")
+                .dir
+                .clone()
+        };
+        let (dir, segment_id) = match existing_dir {
+            Some(dir) => {
+                let mut inner = self.inner.lock().expect("gbk spill store lock not poisoned");
+                let segment_id = inner.next_segment_id;
+                inner.next_segment_id += 1;
+                (dir, segment_id)
             }
-        }
-        if timestamp_min == i64::MAX || timestamp_max == i64::MIN {
-            return Err(anyhow!("GBK spill payload has no event timestamps"));
-        }
-        chunks.push(ArrowValueChunk {
-            batch,
-            timestamp_min,
-            timestamp_max,
-        });
-    }
-    Ok(chunks)
-}
+            None => {
+                let spill_parent = Path::new(store.catalog.warehouse()).join(".gbk-spill");
+                tokio::fs::create_dir_all(&spill_parent).await?;
+                let new_dir = Arc::new(
+                    tempfile::Builder::new()
+                        .prefix("gbk-state-")
+                        .tempdir_in(&spill_parent)?,
+                );
+                let mut inner = self.inner.lock().expect("gbk spill store lock not poisoned");
+                let dir = inner.dir.get_or_insert(new_dir).clone();
+                let segment_id = inner.next_segment_id;
+                inner.next_segment_id += 1;
+                (dir, segment_id)
+            }
+        };
 
-/// Delete local spill chunk files after a closing pane is durably emitted.
-async fn delete_gbk_spill_chunks(store: &FlareElementStore, chunk_ids: &[i64]) -> Result<()> {
-    for chunk_id in chunk_ids {
-        let path = gbk_chunk_file_path(store, *chunk_id);
-        let _ = tokio::fs::remove_file(&path).await;
+        let dir_guard = Arc::clone(&dir);
+        let spans = tokio::task::spawn_blocking(move || -> Result<Vec<(u64, u64)>> {
+            let path = Self::segment_file_path(dir_guard.path(), segment_id);
+            let file = std::fs::File::create(&path)?;
+            let mut writer = BufWriter::new(file);
+            let mut offset = 0u64;
+            let mut spans = Vec::with_capacity(payloads.len());
+            for payload in &payloads {
+                let len = u64::try_from(payload.len())?;
+                writer.write_all(payload)?;
+                spans.push((offset, len));
+                offset = offset
+                    .checked_add(len)
+                    .ok_or_else(|| anyhow!("GBK spill segment offset overflow"))?;
+            }
+            writer.flush()?;
+            Ok(spans)
+        })
+        .await??;
+
+        let mut inner = self.inner.lock().expect("gbk spill store lock not poisoned");
+        inner
+            .live_chunks_per_segment
+            .insert(segment_id, spans.len());
+        Ok((segment_id, spans))
     }
-    Ok(())
+
+    async fn read_chunks(&self, references: &[SpilledChunkRef]) -> Result<Vec<ArrowValueChunk>> {
+        if references.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = {
+            self.inner
+                .lock()
+                .expect("gbk spill store lock not poisoned")
+                .dir
+                .clone()
+        }
+        .ok_or_else(|| anyhow!("GBK spill directory is missing while reading spilled chunks"))?;
+
+        let mut by_segment: BTreeMap<i64, Vec<(usize, u64, u64, i64)>> = BTreeMap::new();
+        for (orig_idx, reference) in references.iter().enumerate() {
+            by_segment.entry(reference.segment_id).or_default().push((
+                orig_idx,
+                reference.offset,
+                reference.len,
+                reference.chunk_id,
+            ));
+        }
+        let total = references.len();
+        tokio::task::spawn_blocking(move || -> Result<Vec<ArrowValueChunk>> {
+            let mut results: Vec<Option<ArrowValueChunk>> = (0..total).map(|_| None).collect();
+            for (segment_id, mut entries) in by_segment {
+                entries.sort_by_key(|(_, offset, _, _)| *offset);
+                let path = Self::segment_file_path(dir.path(), segment_id);
+                let mut file = std::fs::File::open(&path).map_err(|err| {
+                    anyhow!(
+                        "GBK spill segment file {} is missing for segment {segment_id}: {err}",
+                        path.display()
+                    )
+                })?;
+                let mut cursor = 0u64;
+                for (orig_idx, offset, len, chunk_id) in entries {
+                    if offset != cursor {
+                        file.seek(SeekFrom::Start(offset))?;
+                        cursor = offset;
+                    }
+                    let byte_len = usize::try_from(len)
+                        .map_err(|_| anyhow!("GBK spill chunk {chunk_id} exceeds usize"))?;
+                    let mut payload = vec![0u8; byte_len];
+                    file.read_exact(&mut payload).map_err(|err| {
+                        anyhow!(
+                            "GBK spill chunk {chunk_id} read failed in segment {segment_id}: {err}"
+                        )
+                    })?;
+                    cursor = cursor
+                        .checked_add(len)
+                        .ok_or_else(|| anyhow!("GBK spill read cursor overflow"))?;
+                    let batch = decode_arrow_chunk(&payload)?;
+                    let timestamps = batch
+                        .column_by_name(WINDOW_TIMESTAMP_COLUMN)
+                        .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+                        .ok_or_else(|| {
+                            anyhow!("GBK spill payload has invalid event timestamp column")
+                        })?;
+                    let (mut timestamp_min, mut timestamp_max) = (i64::MAX, i64::MIN);
+                    for index in 0..timestamps.len() {
+                        if !timestamps.is_null(index) {
+                            timestamp_min = timestamp_min.min(timestamps.value(index));
+                            timestamp_max = timestamp_max.max(timestamps.value(index));
+                        }
+                    }
+                    if timestamp_min == i64::MAX || timestamp_max == i64::MIN {
+                        return Err(anyhow!("GBK spill payload has no event timestamps"));
+                    }
+                    results[orig_idx] = Some(ArrowValueChunk {
+                        batch,
+                        timestamp_min,
+                        timestamp_max,
+                    });
+                }
+            }
+            results
+                .into_iter()
+                .map(|chunk| chunk.ok_or_else(|| anyhow!("missing decoded GBK spill chunk")))
+                .collect()
+        })
+        .await?
+    }
+
+    async fn release_chunks(&self, references: &[SpilledChunkRef]) -> Result<()> {
+        if references.is_empty() {
+            return Ok(());
+        }
+        let paths_to_delete = {
+            let mut inner = self.inner.lock().expect("gbk spill store lock not poisoned");
+            let mut deleted_segments = Vec::new();
+            for reference in references {
+                let remove_segment = if let Some(count) =
+                    inner.live_chunks_per_segment.get_mut(&reference.segment_id)
+                {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                } else {
+                    false
+                };
+                if remove_segment {
+                    inner.live_chunks_per_segment.remove(&reference.segment_id);
+                    if let Some(dir) = inner.dir.as_ref() {
+                        deleted_segments
+                            .push(Self::segment_file_path(dir.path(), reference.segment_id));
+                    }
+                }
+            }
+            deleted_segments
+        };
+        for path in paths_to_delete {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        Ok(())
+    }
 }
 
 /// Storage boundary for accumulated GroupByKey state. Trigger and pane metadata
@@ -363,9 +591,14 @@ struct InMemoryGbkStateInner {
 #[derive(Clone, Default)]
 struct InMemoryGbkState {
     inner: Arc<Mutex<InMemoryGbkStateInner>>,
+    spill_store: GbkSpillStore,
 }
 
 impl InMemoryGbkState {
+    fn spill_store(&self) -> &GbkSpillStore {
+        &self.spill_store
+    }
+
     fn memory_snapshot(&self) -> (usize, usize, usize, usize) {
         let inner = self.inner.lock().expect("gbk state lock not poisoned");
         (
@@ -425,7 +658,7 @@ impl GbkStateBackend for InMemoryGbkState {
         store: &FlareElementStore,
         memory_limit_bytes: usize,
     ) -> Result<()> {
-        let pending = {
+        let (pending_meta, payloads) = {
             let inner = self.inner.lock().expect("gbk state lock not poisoned");
             if inner.in_memory_bytes <= memory_limit_bytes {
                 return Ok(());
@@ -435,25 +668,19 @@ impl GbkStateBackend for InMemoryGbkState {
             // another full scan/write immediately after crossing the limit.
             let target_bytes = memory_limit_bytes / 2;
             let mut remaining_bytes = inner.in_memory_bytes;
-            let mut pending = Vec::new();
+            let mut pending_meta = Vec::new();
+            let mut payloads = Vec::new();
             for (identity, state) in &inner.states {
                 for chunk in &state.elements {
                     if remaining_bytes <= target_bytes {
                         break;
                     }
                     let memory_bytes = chunk.batch.get_array_memory_size();
-                    let reference = SpilledChunkRef {
-                        group: identity.clone(),
-                        generation: state.generation,
-                        chunk_id: NEXT_GBK_SPILL_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
-                    };
+                    let chunk_id = NEXT_GBK_SPILL_CHUNK_ID.fetch_add(1, Ordering::Relaxed);
                     let payload = encode_arrow_chunk(&chunk.batch)?;
                     if !payload.is_empty() {
-                        pending.push(SpillRow {
-                            reference,
-                            payload,
-                            memory_bytes,
-                        });
+                        pending_meta.push((identity.clone(), state.generation, chunk_id, memory_bytes));
+                        payloads.push(payload);
                         remaining_bytes = remaining_bytes.saturating_sub(memory_bytes);
                     }
                 }
@@ -461,48 +688,66 @@ impl GbkStateBackend for InMemoryGbkState {
                     break;
                 }
             }
-            pending
+            (pending_meta, payloads)
         };
-        if pending.is_empty() {
+        if payloads.is_empty() {
             return Ok(());
         }
 
-        append_gbk_spill_rows(store, &pending).await?;
-        let mut inner = self.inner.lock().expect("gbk state lock not poisoned");
-        let mut grouped: HashMap<GroupIdentity, Vec<(SpilledChunkRef, usize)>> = HashMap::new();
-        for row in pending {
-            grouped
-                .entry(row.reference.group.clone())
-                .or_default()
-                .push((row.reference, row.memory_bytes));
-        }
-        let mut freed_bytes = 0usize;
-        let mut freed_chunks = 0usize;
-        for (identity, references) in grouped {
-            if let Some(state) = inner.states.get_mut(&identity) {
-                let count = references.len().min(state.elements.len());
-                freed_bytes = freed_bytes.saturating_add(
-                    references
-                        .iter()
-                        .take(count)
-                        .map(|(_, bytes)| *bytes)
-                        .sum::<usize>(),
-                );
-                freed_chunks = freed_chunks.saturating_add(count);
-                state.elements.drain(..count);
-                state.spilled.extend(
-                    references
-                        .into_iter()
-                        .take(count)
-                        .map(|(reference, _)| reference),
-                );
+        let (segment_id, spans) = self.spill_store.write_segment(store, payloads).await?;
+        let unattached = {
+            let mut inner = self.inner.lock().expect("gbk state lock not poisoned");
+            let mut grouped: HashMap<GroupIdentity, Vec<(SpilledChunkRef, usize)>> = HashMap::new();
+            for ((group, generation, chunk_id, memory_bytes), (offset, len)) in
+                pending_meta.into_iter().zip(spans)
+            {
+                let reference = SpilledChunkRef {
+                    group: group.clone(),
+                    generation,
+                    chunk_id,
+                    segment_id,
+                    offset,
+                    len,
+                };
+                grouped
+                    .entry(group)
+                    .or_default()
+                    .push((reference, memory_bytes));
             }
+            let mut freed_bytes = 0usize;
+            let mut freed_chunks = 0usize;
+            let mut unattached = Vec::new();
+            for (identity, references) in grouped {
+                if let Some(state) = inner.states.get_mut(&identity) {
+                    let count = references.len().min(state.elements.len());
+                    freed_bytes = freed_bytes.saturating_add(
+                        references
+                            .iter()
+                            .take(count)
+                            .map(|(_, bytes)| *bytes)
+                            .sum::<usize>(),
+                    );
+                    freed_chunks = freed_chunks.saturating_add(count);
+                    state.elements.drain(..count);
+                    let mut iter = references.into_iter();
+                    state
+                        .spilled
+                        .extend(iter.by_ref().take(count).map(|(reference, _)| reference));
+                    unattached.extend(iter.map(|(reference, _)| reference));
+                } else {
+                    unattached.extend(references.into_iter().map(|(reference, _)| reference));
+                }
+            }
+            inner.in_memory_bytes = inner.in_memory_bytes.saturating_sub(freed_bytes);
+            inner.total_spilled_arrow_bytes_estimate = inner
+                .total_spilled_arrow_bytes_estimate
+                .saturating_add(freed_bytes);
+            inner.total_spilled_chunks = inner.total_spilled_chunks.saturating_add(freed_chunks);
+            unattached
+        };
+        if !unattached.is_empty() {
+            self.spill_store.release_chunks(&unattached).await?;
         }
-        inner.in_memory_bytes = inner.in_memory_bytes.saturating_sub(freed_bytes);
-        inner.total_spilled_arrow_bytes_estimate = inner
-            .total_spilled_arrow_bytes_estimate
-            .saturating_add(freed_bytes);
-        inner.total_spilled_chunks = inner.total_spilled_chunks.saturating_add(freed_chunks);
         Ok(())
     }
 
@@ -517,23 +762,27 @@ impl GbkStateBackend for InMemoryGbkState {
     ) -> Result<Option<ArrowPane>> {
         let end = window.max_timestamp_millis();
         let expired = spec.earliest_completion(end) < input_watermark;
-        let mut inner = self.inner.lock().expect("gbk state lock not poisoned");
-        if inner.states.is_empty()
-            && expired
+        if expired
             && spec.trigger == Trigger::Default
             && spec.accumulation == AccumulationMode::Discarding
         {
-            let (timestamp_min, timestamp_max) = chunk_timestamp_extrema(&elements);
-            let timestamp_millis =
-                output_timestamp(spec.output_time, &window, timestamp_min, timestamp_max);
-            return Ok(Some(ArrowPane {
-                chunks: elements,
-                spilled: Vec::new(),
-                timestamp_millis,
-                window,
-                pane: pane_info(crate::coders::primitives::PaneTiming::OnTime, 0, true, true),
-            }));
+            let inner = self.inner.lock().expect("gbk state lock not poisoned");
+            if inner.states.is_empty() {
+                let (timestamp_min, timestamp_max) = chunk_timestamp_extrema(&elements);
+                let timestamp_millis =
+                    output_timestamp(spec.output_time, &window, timestamp_min, timestamp_max);
+                return Ok(Some(ArrowPane {
+                    chunks: elements,
+                    spilled: Vec::new(),
+                    timestamp_millis,
+                    window,
+                    pane: pane_info(crate::coders::primitives::PaneTiming::OnTime, 0, true, true),
+                }));
+            }
         }
+
+        let elements = coalesce_arrow_chunks(elements)?;
+        let mut inner = self.inner.lock().expect("gbk state lock not poisoned");
 
         let identity = group_identity(&key, &window);
         let (bytes_before, bytes_after, closed, output) = {
@@ -683,7 +932,15 @@ fn output_timestamp(
         OutputTime::EarliestInPane => {
             pane_timestamp_min.unwrap_or_else(|| window.max_timestamp_millis())
         }
-        OutputTime::EndOfWindow => window.max_timestamp_millis(),
+        OutputTime::EndOfWindow => match window {
+            // Custom opaque windows do not expose their real end timestamp to
+            // the runner, so emit within the observed event timestamps to stay
+            // within the SDK window's [start, maxTimestamp] bounds.
+            BeamWindow::Opaque { .. } => {
+                pane_timestamp_max.unwrap_or_else(|| window.max_timestamp_millis())
+            }
+            _ => window.max_timestamp_millis(),
+        },
     }
 }
 
@@ -804,23 +1061,24 @@ fn arrow_panes_to_batch(
 }
 
 async fn write_arrow_panes(
-    store: &FlareElementStore,
+    spill_store: &GbkSpillStore,
     writer: &mut PCollectionWriter,
     mut panes: Vec<ArrowPane>,
+    accumulation: AccumulationMode,
 ) -> Result<()> {
     if panes.is_empty() {
         return Ok(());
     }
-    let closing_chunk_ids: Vec<i64> = panes
+    let releasable: Vec<SpilledChunkRef> = panes
         .iter()
-        .filter(|pane| pane.pane.is_last)
-        .flat_map(|pane| pane.spilled.iter().map(|reference| reference.chunk_id))
+        .filter(|pane| pane.pane.is_last || accumulation == AccumulationMode::Discarding)
+        .flat_map(|pane| pane.spilled.iter().cloned())
         .collect();
     let references: Vec<_> = panes
         .iter()
         .flat_map(|pane| pane.spilled.iter().cloned())
         .collect();
-    let mut loaded = read_gbk_spill_chunks(store, &references).await?.into_iter();
+    let mut loaded = spill_store.read_chunks(&references).await?.into_iter();
     for pane in &mut panes {
         let mut spilled: Vec<_> = loaded.by_ref().take(pane.spilled.len()).collect();
         spilled.append(&mut pane.chunks);
@@ -830,8 +1088,8 @@ async fn write_arrow_panes(
     writer
         .write_arrow_batch_with_window_metadata(batch, schema, metadata)
         .await?;
-    if !closing_chunk_ids.is_empty() {
-        delete_gbk_spill_chunks(store, &closing_chunk_ids).await?;
+    if !releasable.is_empty() {
+        spill_store.release_chunks(&releasable).await?;
     }
     Ok(())
 }
@@ -974,7 +1232,16 @@ impl FlareTransform for GroupByKey {
             DEFAULT_GBK_STATE_MEMORY_LIMIT_BYTES,
         );
         let window_major = !needs_merge && !is_global_window;
-        let mut current_watermark = ctx.input_watermark;
+        let bounded_final_default = ctx.input_is_bounded
+            && ctx.upstream_complete
+            && previous_watermark.is_none()
+            && spec.trigger == Trigger::Default
+            && spec.accumulation == AccumulationMode::Discarding;
+        let mut current_watermark = if bounded_final_default {
+            crate::engine::watermark::MAX_TIMESTAMP
+        } else {
+            ctx.input_watermark
+        };
         let (sorted_inputs, latest) = open_sorted_input_streams(
             &ctx.store,
             &input_pcollection_id,
@@ -1047,7 +1314,13 @@ impl FlareTransform for GroupByKey {
                         .await?;
                     group_time += group_started.elapsed();
                     let write_started = Instant::now();
-                    flush_output_if_full(&ctx.store, &mut writer, &mut output).await?;
+                    flush_output_if_full(
+                        self.state.spill_store(),
+                        &mut writer,
+                        &mut output,
+                        spec.accumulation,
+                    )
+                    .await?;
                     write_time += write_started.elapsed();
                     if decoded_rows >= next_progress {
                         let (state_bytes, state_groups, spilled_bytes, spilled_chunks) =
@@ -1101,7 +1374,13 @@ impl FlareTransform for GroupByKey {
                 self.state
                     .spill_over_limit(&ctx.store, state_memory_limit_bytes)
                     .await?;
-                flush_output_if_full(&ctx.store, &mut writer, &mut output).await?;
+                flush_output_if_full(
+                    self.state.spill_store(),
+                    &mut writer,
+                    &mut output,
+                    spec.accumulation,
+                )
+                .await?;
                 Ok(())
             }
             .await;
@@ -1137,11 +1416,29 @@ impl FlareTransform for GroupByKey {
                 break;
             }
             fired += ready.len();
-            write_arrow_panes(&ctx.store, &mut writer, ready).await?;
+            write_arrow_panes(
+                self.state.spill_store(),
+                &mut writer,
+                ready,
+                spec.accumulation,
+            )
+            .await?;
         }
-        flush_output_if_full(&ctx.store, &mut writer, &mut output).await?;
+        flush_output_if_full(
+            self.state.spill_store(),
+            &mut writer,
+            &mut output,
+            spec.accumulation,
+        )
+        .await?;
         if !output.is_empty() {
-            write_arrow_panes(&ctx.store, &mut writer, std::mem::take(&mut output)).await?;
+            write_arrow_panes(
+                self.state.spill_store(),
+                &mut writer,
+                std::mem::take(&mut output),
+                spec.accumulation,
+            )
+            .await?;
         }
 
         // Advance the input cursor only after all emitted panes are durable.
@@ -1816,12 +2113,24 @@ impl SortedGroupDecoder {
         let value_column = batch
             .column_by_name(VALUE_COLUMN)
             .ok_or_else(|| anyhow!("GroupByKey input is missing '{VALUE_COLUMN}'"))?;
-        let timestamps = batch
+        let timestamp_column = batch
             .column_by_name(WINDOW_TIMESTAMP_COLUMN)
-            .ok_or_else(|| anyhow!("GroupByKey is missing '{WINDOW_TIMESTAMP_COLUMN}'"))?
+            .ok_or_else(|| anyhow!("GroupByKey is missing '{WINDOW_TIMESTAMP_COLUMN}'"))?;
+        let timestamps = timestamp_column
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or_else(|| anyhow!("GroupByKey timestamp must be an Int64 column"))?;
+        let batch_schema = batch.schema();
+        let chunk_schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                batch_schema.field_with_name(KEY_COLUMN)?.clone(),
+                batch_schema.field_with_name(VALUE_COLUMN)?.clone(),
+                batch_schema
+                    .field_with_name(WINDOW_TIMESTAMP_COLUMN)?
+                    .clone(),
+            ],
+            batch_schema.metadata().clone(),
+        ));
         let mut completed_groups = Vec::new();
         let mut completed_windows = Vec::new();
         let mut start = 0;
@@ -1891,26 +2200,12 @@ impl SortedGroupDecoder {
                 .ok_or_else(|| anyhow!("GroupByKey encountered a malformed binary window key"))?;
             let timestamp_min = (start..end).map(|row| timestamps.value(row)).min().unwrap();
             let timestamp_max = (start..end).map(|row| timestamps.value(row)).max().unwrap();
-            let chunk_schema = Arc::new(ArrowSchema::new_with_metadata(
-                vec![
-                    batch.schema().field_with_name(KEY_COLUMN)?.clone(),
-                    batch.schema().field_with_name(VALUE_COLUMN)?.clone(),
-                    batch
-                        .schema()
-                        .field_with_name(WINDOW_TIMESTAMP_COLUMN)?
-                        .clone(),
-                ],
-                batch.schema().metadata().clone(),
-            ));
             let chunk_batch = RecordBatch::try_new(
-                chunk_schema,
+                Arc::clone(&chunk_schema),
                 vec![
                     key_column.slice(start, end - start),
                     value_column.slice(start, end - start),
-                    batch
-                        .column_by_name(WINDOW_TIMESTAMP_COLUMN)
-                        .expect("timestamp column validated above")
-                        .slice(start, end - start),
+                    timestamp_column.slice(start, end - start),
                 ],
             )?;
             let chunk = ArrowValueChunk {
@@ -1978,10 +2273,10 @@ fn apply_merge_results(
             .or_insert_with(|| (merged_window.clone(), Vec::new()));
         entry.1.extend(values);
     }
-    Ok(merged_groups
+    merged_groups
         .into_values()
-        .map(|(window, values)| (key.clone(), window, values))
-        .collect())
+        .map(|(window, values)| Ok((key.clone(), window, coalesce_arrow_chunks(values)?)))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2011,15 +2306,12 @@ async fn process_key_groups_batch(
             continue;
         }
 
-        let groups_for_key: Vec<_> = key_group
-            .windows
-            .into_iter()
-            .map(|(window, values)| (key_group.key.clone(), window, values))
-            .collect();
         if needs_merge {
-            groups.extend(merge_interval_groups(groups_for_key)?);
+            groups.extend(merge_interval_groups(&key_group.key, key_group.windows)?);
         } else {
-            groups.extend(groups_for_key);
+            for (window, values) in key_group.windows {
+                groups.push((key_group.key.clone(), window, values));
+            }
         }
     }
 
@@ -2070,11 +2362,11 @@ async fn process_key_groups_batch(
 /// key, merging is deterministic: sort by start time and combine every pair with
 /// a non-empty overlap. Opaque/custom windows still use the SDK WindowFn below.
 fn merge_interval_groups(
-    groups: Vec<(PrimitiveValue, BeamWindow, Vec<ArrowValueChunk>)>,
+    key: &PrimitiveValue,
+    windows: Vec<(BeamWindow, Vec<ArrowValueChunk>)>,
 ) -> Result<Vec<(PrimitiveValue, BeamWindow, Vec<ArrowValueChunk>)>> {
-    let mut by_key: HashMap<String, (PrimitiveValue, Vec<(i64, i64, Vec<ArrowValueChunk>)>)> =
-        HashMap::new();
-    for (key, window, values) in groups {
+    let mut intervals = Vec::with_capacity(windows.len());
+    for (window, values) in windows {
         let BeamWindow::Interval {
             start_millis,
             end_millis,
@@ -2084,57 +2376,52 @@ fn merge_interval_groups(
                 "native interval merge received a non-interval window"
             ));
         };
-        by_key
-            .entry(format!("{key:?}"))
-            .or_insert_with(|| (key, Vec::new()))
-            .1
-            .push((start_millis, end_millis, values));
+        intervals.push((start_millis, end_millis, values));
     }
 
+    intervals.sort_by_key(|(start, end, _)| (*start, *end));
     let mut merged = Vec::new();
-    for (key, mut windows) in by_key.into_values() {
-        windows.sort_by_key(|(start, end, _)| (*start, *end));
-        let mut iter = windows.into_iter();
-        let Some((mut start, mut end, mut values)) = iter.next() else {
-            continue;
-        };
-        for (next_start, next_end, next_values) in iter {
-            if next_start < end {
-                end = end.max(next_end);
-                values.extend(next_values);
-            } else {
-                merged.push((
-                    key.clone(),
-                    BeamWindow::Interval {
-                        start_millis: start,
-                        end_millis: end,
-                    },
-                    std::mem::take(&mut values),
-                ));
-                start = next_start;
-                end = next_end;
-                values = next_values;
-            }
+    let mut iter = intervals.into_iter();
+    let Some((mut start, mut end, mut values)) = iter.next() else {
+        return Ok(merged);
+    };
+    for (next_start, next_end, next_values) in iter {
+        if next_start < end {
+            end = end.max(next_end);
+            values.extend(next_values);
+        } else {
+            merged.push((
+                key.clone(),
+                BeamWindow::Interval {
+                    start_millis: start,
+                    end_millis: end,
+                },
+                coalesce_arrow_chunks(std::mem::take(&mut values))?,
+            ));
+            start = next_start;
+            end = next_end;
+            values = next_values;
         }
-        merged.push((
-            key,
-            BeamWindow::Interval {
-                start_millis: start,
-                end_millis: end,
-            },
-            values,
-        ));
     }
+    merged.push((
+        key.clone(),
+        BeamWindow::Interval {
+            start_millis: start,
+            end_millis: end,
+        },
+        coalesce_arrow_chunks(values)?,
+    ));
     Ok(merged)
 }
 
 async fn flush_output_if_full(
-    store: &FlareElementStore,
+    spill_store: &GbkSpillStore,
     writer: &mut PCollectionWriter,
     output: &mut Vec<ArrowPane>,
+    accumulation: AccumulationMode,
 ) -> Result<()> {
     if output.len() >= OUTPUT_BATCH_SIZE {
-        write_arrow_panes(store, writer, std::mem::take(output)).await?;
+        write_arrow_panes(spill_store, writer, std::mem::take(output), accumulation).await?;
         output.reserve(OUTPUT_BATCH_SIZE);
     }
     Ok(())
@@ -2418,7 +2705,9 @@ mod tests {
         state.begin_run().await;
         let mut panes = state.take_ready(&spec, i64::MAX, 0, 1).await.unwrap();
         assert_eq!(panes.len(), 1);
-        let mut spilled = read_gbk_spill_chunks(&store, &panes[0].spilled)
+        let mut spilled = state
+            .spill_store()
+            .read_chunks(&panes[0].spilled)
             .await
             .unwrap();
         spilled.append(&mut panes[0].chunks);
@@ -2465,6 +2754,9 @@ mod tests {
             },
             generation: 6,
             chunk_id: 91,
+            segment_id: 1,
+            offset: 0,
+            len: 64,
         };
         let mut state = WindowState::new(interval(0, 10), TriggerRunner::new(Trigger::Default));
         state.generation = 6;
@@ -2503,23 +2795,32 @@ mod tests {
             window: b"encoded-window".to_vec(),
         };
         let payload = encode_arrow_chunk(&input).unwrap();
-        let references = [1_i64, 2_i64].map(|chunk_id| SpilledChunkRef {
-            group: group.clone(),
-            generation: 4,
-            chunk_id,
-        });
-        let rows = references
-            .iter()
-            .cloned()
-            .map(|reference| SpillRow {
-                reference,
-                payload: payload.clone(),
-                memory_bytes: input.get_array_memory_size(),
-            })
-            .collect::<Vec<_>>();
+        let spill_store = GbkSpillStore::default();
+        let (segment_id, spans) = spill_store
+            .write_segment(&store, vec![payload.clone(), payload])
+            .await
+            .unwrap();
+        assert_eq!(spans.len(), 2);
+        assert!(
+            spill_store
+                .segment_path(segment_id)
+                .is_some_and(|path| path.exists())
+        );
 
-        append_gbk_spill_rows(&store, &rows).await.unwrap();
-        let chunks = read_gbk_spill_chunks(&store, &references).await.unwrap();
+        let references: Vec<SpilledChunkRef> = spans
+            .into_iter()
+            .enumerate()
+            .map(|(index, (offset, len))| SpilledChunkRef {
+                group: group.clone(),
+                generation: 4,
+                chunk_id: index as i64 + 1,
+                segment_id,
+                offset,
+                len,
+            })
+            .collect();
+
+        let chunks = spill_store.read_chunks(&references).await.unwrap();
         assert_eq!(chunks.len(), 2, "equal values must not be deduplicated");
         for chunk in chunks {
             assert_eq!(chunk.timestamp_min, 11);
@@ -2553,42 +2854,94 @@ mod tests {
         )
         .unwrap();
         let payload = encode_arrow_chunk(&input).unwrap();
-        let reference = SpilledChunkRef {
-            group: GroupIdentity {
-                key: b"k".to_vec(),
-                window: b"w".to_vec(),
-            },
-            generation: 1,
-            chunk_id: 12345,
-        };
-        let row = SpillRow {
-            reference: reference.clone(),
-            payload,
-            memory_bytes: input.get_array_memory_size(),
-        };
-        append_gbk_spill_rows(&store, &[row]).await.unwrap();
 
-        let chunk_path = gbk_chunk_file_path(&store, 12345);
-        assert!(
-            chunk_path.exists(),
-            "spill chunk file should exist after append"
-        );
+        let dir_path = {
+            let state = InMemoryGbkState::default();
+            let spill_store = state.spill_store();
+            let (segment_id, spans) = spill_store
+                .write_segment(&store, vec![payload.clone()])
+                .await
+                .unwrap();
+            let (offset, len) = spans[0];
+            let reference = SpilledChunkRef {
+                group: GroupIdentity {
+                    key: b"k".to_vec(),
+                    window: b"w".to_vec(),
+                },
+                generation: 1,
+                chunk_id: 12345,
+                segment_id,
+                offset,
+                len,
+            };
 
-        let mut writer = PCollectionWriter::new(store.clone(), "test_output".to_string());
-        let pane = ArrowPane {
-            chunks: Vec::new(),
-            spilled: vec![reference],
-            timestamp_millis: 100,
-            window: interval(0, 1000),
-            pane: pane_info(crate::coders::primitives::PaneTiming::OnTime, 0, true, true),
-        };
+            let segment_path = spill_store.segment_path(segment_id).unwrap();
+            assert!(
+                segment_path.exists(),
+                "spill segment file should exist after write"
+            );
 
-        write_arrow_panes(&store, &mut writer, vec![pane])
+            // A non-closing Accumulating pane must keep the spilled segment alive.
+            let mut writer = PCollectionWriter::new(store.clone(), "test_output".to_string());
+            let early_pane = ArrowPane {
+                chunks: Vec::new(),
+                spilled: vec![reference.clone()],
+                timestamp_millis: 100,
+                window: interval(0, 1000),
+                pane: pane_info(crate::coders::primitives::PaneTiming::Early, 0, true, false),
+            };
+            write_arrow_panes(
+                spill_store,
+                &mut writer,
+                vec![early_pane],
+                AccumulationMode::Accumulating,
+            )
             .await
             .unwrap();
+            assert!(
+                segment_path.exists(),
+                "non-closing Accumulating pane must not delete spill segment"
+            );
+
+            // Once the closing pane emits, the segment file is unlinked.
+            let closing_pane = ArrowPane {
+                chunks: Vec::new(),
+                spilled: vec![reference],
+                timestamp_millis: 100,
+                window: interval(0, 1000),
+                pane: pane_info(
+                    crate::coders::primitives::PaneTiming::OnTime,
+                    1,
+                    false,
+                    true,
+                ),
+            };
+            write_arrow_panes(
+                spill_store,
+                &mut writer,
+                vec![closing_pane],
+                AccumulationMode::Accumulating,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !segment_path.exists(),
+                "spill segment file should be deleted after closing pane is emitted"
+            );
+
+            // Also verify dropping InMemoryGbkState removes its TempDir even if segments remain.
+            let (_seg2, _) = spill_store
+                .write_segment(&store, vec![payload])
+                .await
+                .unwrap();
+            let dir_path = spill_store.dir_path().unwrap();
+            assert!(dir_path.exists());
+            dir_path
+        };
+
         assert!(
-            !chunk_path.exists(),
-            "spill chunk file should be deleted after closing pane is emitted"
+            !dir_path.exists(),
+            "dropping InMemoryGbkState must clean up its spill TempDir"
         );
     }
 
@@ -2689,6 +3042,7 @@ mod tests {
                 processing_time: 0,
                 input_watermark,
                 input_is_bounded: true,
+                upstream_complete: false,
                 output_coder: None,
                 window_merger: None,
                 source_reports: None,
@@ -2718,6 +3072,7 @@ mod tests {
                 processing_time: 0,
                 input_watermark,
                 input_is_bounded: true,
+                upstream_complete: false,
                 output_coder: None,
                 window_merger: None,
                 source_reports: None,
@@ -3525,5 +3880,274 @@ mod tests {
             evaluated_watermark.unwrap_or(i64::MIN) >= 3000,
             "evaluated watermark must advance past the last completed window (3000), got {evaluated_watermark:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn sliced_arrow_chunks_are_compacted_and_accounted_accurately() {
+        let (_dir, store) = make_store().await;
+        let num_rows = 4_096usize;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new(KEY_COLUMN, ArrowDataType::Binary, false),
+            ArrowField::new(VALUE_COLUMN, ArrowDataType::Binary, false),
+            ArrowField::new(WINDOW_TIMESTAMP_COLUMN, ArrowDataType::Int64, false),
+        ]));
+        let keys: Vec<&[u8]> = vec![b"k"; num_rows];
+        let payload = vec![b'x'; 64];
+        let values: Vec<&[u8]> = vec![payload.as_slice(); num_rows];
+        let timestamps: Vec<i64> = (0..num_rows as i64).collect();
+        let big_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(BinaryArray::from(keys)),
+                Arc::new(BinaryArray::from(values)),
+                Arc::new(Int64Array::from(timestamps)),
+            ],
+        )
+        .unwrap();
+        let parent_bytes = big_batch.get_array_memory_size();
+        assert!(parent_bytes > 200_000);
+
+        let chunks: Vec<ArrowValueChunk> = (0..100usize)
+            .map(|row| ArrowValueChunk {
+                batch: big_batch.slice(row, 1),
+                timestamp_min: row as i64,
+                timestamp_max: row as i64,
+            })
+            .collect();
+        // Before compaction, summing get_array_memory_size() across 100 slices
+        // reports ~100 * parent_bytes (~30+ MB).
+        assert_eq!(arrow_chunks_memory_bytes(&chunks), 100 * parent_bytes);
+
+        let state = InMemoryGbkState::default();
+        let spec = TriggerSpec::from_windowing_strategy(None);
+        state
+            .apply_group(
+                PrimitiveValue::String("hot".to_string()),
+                BeamWindow::Global,
+                chunks,
+                &spec,
+                crate::engine::watermark::MIN_TIMESTAMP,
+                0,
+            )
+            .await
+            .unwrap();
+
+        let (state_bytes, state_groups, _, spilled_chunks) = state.memory_snapshot();
+        assert_eq!(state_groups, 1);
+        assert!(
+            state_bytes < parent_bytes,
+            "compacted 100-row chunk should occupy far less than one full parent batch ({state_bytes} vs {parent_bytes})"
+        );
+        // Should not trigger false spills under a 1 MB limit.
+        state.spill_over_limit(&store, 1024 * 1024).await.unwrap();
+        assert_eq!(spilled_chunks, 0);
+        assert_eq!(state.memory_snapshot().3, 0);
+    }
+
+    #[tokio::test]
+    async fn session_windows_merge_coalesce_and_emit_without_spilling_on_bounded_final_run() {
+        let (_dir, store) = make_store().await;
+        let input = "gbk-in-session-fast";
+        let output = "gbk-out-session-fast";
+        let transform = GroupByKey::with(
+            "gbk-session-fast".to_string(),
+            HashMap::from([("in".to_string(), input.to_string())]),
+            HashMap::from([("out".to_string(), output.to_string())]),
+            "GroupByKey".to_string(),
+        );
+
+        // Two overlapping session windows for key "a" ([100, 200) and [150, 250) -> [100, 250)),
+        // plus one disjoint window ([400, 500)), and one window for key "b".
+        store
+            .write_windowed_value_batch(
+                input,
+                vec![
+                    kv_windowed("a", 1, vec![interval(100, 200)], 100),
+                    kv_windowed("a", 2, vec![interval(150, 250)], 150),
+                    kv_windowed("a", 3, vec![interval(400, 500)], 400),
+                    kv_windowed("b", 9, vec![interval(200, 300)], 200),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let strategy = WindowingStrategy {
+            window_fn: Some(FunctionSpec {
+                urn: "beam:window_fn:session_windows:v1".to_string(),
+                payload: Vec::new(),
+            }),
+            merge_status: merge_status::Enum::NeedsMerge as i32,
+            ..WindowingStrategy::default()
+        };
+
+        transform
+            .execute(ExecutionContext {
+                store: store.clone(),
+                input_pcollection_ids: vec![input.to_string()],
+                output_pcollection_id: output.to_string(),
+                consumer_transfrom_id: "consumer".to_string(),
+                stage_id: "gbk-session-fast".to_string(),
+                windowing_strategy: Some(strategy),
+                processing_time: 0,
+                input_watermark: 100,
+                input_is_bounded: true,
+                upstream_complete: true,
+                output_coder: None,
+                window_merger: None,
+                source_reports: None,
+            })
+            .await
+            .unwrap();
+
+        let panes = scan_output(&store, output).await;
+        assert_eq!(panes.len(), 3);
+        for pane in &panes {
+            assert_eq!(pane.pane.timing, PaneTiming::OnTime);
+            assert!(pane.pane.is_first);
+            assert!(pane.pane.is_last);
+        }
+        let groups = collect_groups(&panes);
+        assert_eq!(groups.get(&("a".to_string(), 100, 250)), Some(&vec![1, 2]));
+        assert_eq!(groups.get(&("a".to_string(), 400, 500)), Some(&vec![3]));
+        assert_eq!(groups.get(&("b".to_string(), 200, 300)), Some(&vec![9]));
+
+        let (state_bytes, state_groups, _, spilled_chunks) = transform.state.memory_snapshot();
+        assert_eq!(state_groups, 0);
+        assert_eq!(state_bytes, 0);
+        assert_eq!(spilled_chunks, 0);
+    }
+
+    #[tokio::test]
+    async fn session_windows_with_incomplete_upstream_keep_stateful_semantics() {
+        let (_dir, store) = make_store().await;
+        let input = "gbk-in-session-stateful";
+        let output = "gbk-out-session-stateful";
+        let transform = GroupByKey::with(
+            "gbk-session-stateful".to_string(),
+            HashMap::from([("in".to_string(), input.to_string())]),
+            HashMap::from([("out".to_string(), output.to_string())]),
+            "GroupByKey".to_string(),
+        );
+
+        store
+            .write_windowed_value_batch(
+                input,
+                vec![
+                    kv_windowed("a", 1, vec![interval(100, 200)], 100),
+                    kv_windowed("a", 2, vec![interval(150, 250)], 150),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let strategy = WindowingStrategy {
+            window_fn: Some(FunctionSpec {
+                urn: "beam:window_fn:session_windows:v1".to_string(),
+                payload: Vec::new(),
+            }),
+            merge_status: merge_status::Enum::NeedsMerge as i32,
+            ..WindowingStrategy::default()
+        };
+
+        // Run 1 with upstream_complete=false and watermark=100 must hold state without firing.
+        transform
+            .execute(ExecutionContext {
+                store: store.clone(),
+                input_pcollection_ids: vec![input.to_string()],
+                output_pcollection_id: output.to_string(),
+                consumer_transfrom_id: "consumer".to_string(),
+                stage_id: "gbk-session-stateful".to_string(),
+                windowing_strategy: Some(strategy.clone()),
+                processing_time: 0,
+                input_watermark: 100,
+                input_is_bounded: true,
+                upstream_complete: false,
+                output_coder: None,
+                window_merger: None,
+                source_reports: None,
+            })
+            .await
+            .unwrap();
+        assert!(scan_output(&store, output).await.is_empty());
+        assert_eq!(transform.state.memory_snapshot().1, 1);
+
+        // Run 2 at MAX_TIMESTAMP drains and emits the merged session window.
+        transform
+            .execute(ExecutionContext {
+                store: store.clone(),
+                input_pcollection_ids: vec![input.to_string()],
+                output_pcollection_id: output.to_string(),
+                consumer_transfrom_id: "consumer".to_string(),
+                stage_id: "gbk-session-stateful".to_string(),
+                windowing_strategy: Some(strategy),
+                processing_time: 0,
+                input_watermark: crate::engine::watermark::MAX_TIMESTAMP,
+                input_is_bounded: true,
+                upstream_complete: true,
+                output_coder: None,
+                window_merger: None,
+                source_reports: None,
+            })
+            .await
+            .unwrap();
+
+        let panes = scan_output(&store, output).await;
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].pane.timing, PaneTiming::OnTime);
+        assert!(panes[0].pane.is_last);
+        let groups = collect_groups(&panes);
+        assert_eq!(groups.get(&("a".to_string(), 100, 250)), Some(&vec![1, 2]));
+        assert_eq!(transform.state.memory_snapshot().1, 0);
+    }
+
+    #[tokio::test]
+    async fn opaque_window_fires_at_max_timestamp_with_in_window_output_timestamp() {
+        let (_dir, store) = make_store().await;
+        let input = "gbk-in-opaque-window";
+        let output = "gbk-out-opaque-window";
+        let transform = GroupByKey::with(
+            "gbk-opaque".to_string(),
+            HashMap::from([("in".to_string(), input.to_string())]),
+            HashMap::from([("out".to_string(), output.to_string())]),
+            "GroupByKey".to_string(),
+        );
+        let opaque = BeamWindow::Opaque {
+            coder_id: "AuctionOrBidWindowCoder".to_string(),
+            bytes: vec![1, 2, 3, 4],
+        };
+
+        store
+            .write_windowed_value_batch(
+                input,
+                vec![
+                    kv_windowed("k", 10, vec![opaque.clone()], 500),
+                    kv_windowed("k", 20, vec![opaque.clone()], 850),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Finite watermark keeps the opaque window open in state.
+        run_gbk_with(&transform, &store, input, output, 1_000).await;
+        assert!(scan_output(&store, output).await.is_empty());
+        assert_eq!(transform.state.memory_snapshot().1, 1);
+
+        // MAX_TIMESTAMP closes the opaque window and emits an in-window timestamp.
+        run_gbk_with(
+            &transform,
+            &store,
+            input,
+            output,
+            crate::engine::watermark::MAX_TIMESTAMP,
+        )
+        .await;
+
+        let panes = scan_output(&store, output).await;
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].windows, vec![opaque]);
+        assert_eq!(panes[0].timestamp_millis, 850);
+        assert_eq!(panes[0].pane.timing, PaneTiming::OnTime);
+        assert!(panes[0].pane.is_last);
+        assert_eq!(transform.state.memory_snapshot().1, 0);
     }
 }
